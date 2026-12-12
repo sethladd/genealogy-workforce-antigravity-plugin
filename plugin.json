@@ -1,0 +1,12 @@
+{
+  "name": "genealogy-workforce",
+  "displayName": "Genealogy Workforce",
+  "version": "1.0.0",
+  "description": "Multi-agent genealogy workforce for zero-loss raw-source ingestion, BCG GPS/Evidence Explained/DNA auditing, bounded archival research, a static Family Story site, and a localhost Researcher Workbench.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Audit my raw sources/ archive with the genealogy workforce and build the Family Story site",
+    "Run a bounded research sprint on my top Tier-1 contradictions and weak claims",
+    "Launch the localhost Researcher Workbench to review contradictions and research findings"
+  ]
+}

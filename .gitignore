@@ -1,0 +1,65 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Testing, linting & type-checking caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Packaging & build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Environment variables & local secrets (e.g., GEMINI_API_KEY)
+.env
+.env.*
+!.env.example
+
+# Prevent accidentally committing local genealogy workspace / private family data
+/sources/
+/research_sources/
+/human_input/
+/01_catalog/
+/02_extractions/
+/03_knowledge/
+/04_audit/
+/05_research_log/
+/06_published/
+
+# Temporary files & logs
+*.log
+*.tmp
+.tmp/
+
+# OS metadata
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*~
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo

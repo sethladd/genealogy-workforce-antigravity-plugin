@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <!-- Pedigree tree + verification seal with ~10% margin, high contrast on light/dark -->
+  <rect x="26" y="26" width="204" height="204" rx="40" fill="#1E293B" stroke="#D97706" stroke-width="6"/>
+  <!-- Pedigree branches -->
+  <path d="M128 188V136M128 136H76V96M128 136H180V96M76 96H56V68M76 96H96V68M180 96H160V68M180 96H200V68" stroke="#F8FAFC" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Nodes -->
+  <circle cx="56" cy="64" r="9" fill="#F59E0B"/>
+  <circle cx="96" cy="64" r="9" fill="#F59E0B"/>
+  <circle cx="160" cy="64" r="9" fill="#F59E0B"/>
+  <circle cx="200" cy="64" r="9" fill="#F59E0B"/>
+  <circle cx="76" cy="96" r="10" fill="#38BDF8"/>
+  <circle cx="180" cy="96" r="10" fill="#38BDF8"/>
+  <!-- Root verification seal -->
+  <circle cx="128" cy="182" r="26" fill="#059669" stroke="#F8FAFC" stroke-width="5"/>
+  <path d="M117 182l8 8 15-16" stroke="#F8FAFC" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
