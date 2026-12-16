@@ -16,6 +16,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import source_registry  # noqa: E402
 import state_graph  # noqa: E402
 
 
@@ -115,8 +116,10 @@ def compile_ssot_bundle(workspace: str) -> dict:
                 with open(os.path.join(hp_dir, fn), "r", encoding="utf-8", errors="replace") as hpf:
                     human_packets.append({"filename": fn, "content": hpf.read()})
 
-    # Thumbs map by workspace_path -> thumb filename
+    # Thumbs & content-addressed source lookup (hash-first + tombstoned fallback)
     thumb_by_source: dict[str, str] = {}
+    thumb_by_hash: dict[str, str] = {}
+    source_by_hash: dict[str, dict] = {}
     thumbs_dir = os.path.join(ws, "02_extractions", "thumbs")
     for rec in manifest.get("files", []):
         wp = rec.get("workspace_path") or f"sources/{rec['rel_path']}"
@@ -124,6 +127,37 @@ def compile_ssot_bundle(workspace: str) -> dict:
         cand = f"{short}_p1.jpg"
         if short and os.path.isfile(os.path.join(thumbs_dir, cand)):
             thumb_by_source[wp] = cand
+            thumb_by_hash[short] = cand
+        if short and (short not in source_by_hash or not rec.get("is_duplicate")):
+            source_by_hash[short] = {
+                "path": wp,
+                "id": rec.get("canonical_id") or rec.get("id", ""),
+                "status": "present",
+            }
+
+    reg = source_registry.load_registry(ws)
+    deleted_files_count = 0
+    cited_missing_sources_count = 0
+    citations_by_sha = source_registry.collect_citations_by_sha(ws) if reg else {}
+    for sha, rrec in reg.get("by_sha256", {}).items():
+        arch_st = rrec.get("archive_status", "present")
+        if arch_st == "present":
+            continue
+        deleted_files_count += 1
+        if sha in citations_by_sha and any(citations_by_sha[sha].values()):
+            cited_missing_sources_count += 1
+        short = sha[:12]
+        last_path = rrec.get("canonical_path", "")
+        cand = f"{short}_p1.jpg"
+        if short and os.path.isfile(os.path.join(thumbs_dir, cand)):
+            thumb_by_hash[short] = cand
+            if last_path and last_path not in thumb_by_source:
+                thumb_by_source[last_path] = cand
+        source_by_hash[short] = {
+            "path": last_path,
+            "id": rrec.get("canonical_id", ""),
+            "status": "missing_from_sources" if arch_st == "deleted" else "source_modified_reverify",
+        }
 
     # Research inbox from manifest
     research_sources = [
@@ -159,6 +193,8 @@ def compile_ssot_bundle(workspace: str) -> dict:
         "human_packets": human_packets,
         "decisions": decisions,
         "thumb_by_source": thumb_by_source,
+        "thumb_by_hash": thumb_by_hash,
+        "source_by_hash": source_by_hash,
         "archive_health": {
             "total_real_files": manifest.get("total_real_files", 0),
             "unique_files": manifest.get("unique_files", 0),
@@ -168,6 +204,8 @@ def compile_ssot_bundle(workspace: str) -> dict:
             "agent_research_files": manifest.get("agent_research_files", 0),
             "status_counts": manifest.get("status_counts", {}),
             "pii_warning_files": manifest.get("pii_warning_files", []),
+            "deleted_files_count": deleted_files_count,
+            "cited_missing_sources_count": cited_missing_sources_count,
         },
     }
 
@@ -239,7 +277,10 @@ main { max-width:1100px; margin:1.5rem auto; padding:0 1.25rem 3rem; }
 .badge.WEAK { background:#fef3c7; color:#92400e; }
 .badge.DISPUTED { background:#fee2e2; color:#991b1b; }
 .badge.research { background:#ede9fe; color:#5b21b6; }
+.badge.missing { background:#fee2e2; color:#991b1b; }
+.badge.modified { background:#fef3c7; color:#92400e; }
 .cit-btn { font-family:system-ui, sans-serif; font-size:0.78rem; color:var(--accent); background:none; border:1px solid #cbd5e1; border-radius:4px; padding:0.1rem 0.45rem; cursor:pointer; margin:0.15rem 0.25rem 0.15rem 0; }
+.cit-btn.cit-warn { border-color:#d97706; color:#92400e; background:#fffbeb; }
 .cit-btn:hover { background:#f0fdfa; }
 .muted { color:var(--muted); font-family:system-ui, sans-serif; font-size:0.88rem; }
 dialog { max-width:680px; width:92%; border:1px solid var(--border); border-radius:10px; padding:1.25rem; }
@@ -276,15 +317,43 @@ function visibleEvidence(claim) {
   return (claim.evidence || []).filter(e => e.review_status !== "quarantined" && (includeResearch || e.origin !== "agent_research"));
 }
 
+function resolveSource(ev) {
+  const shortHash = ev && ev.sha256 ? String(ev.sha256).slice(0, 12) : "";
+  const reg = shortHash ? (DATA.source_by_hash || {})[shortHash] : null;
+  const path = (reg && reg.path) || (ev && ev.source_path) || "";
+  const archiveStatus = (ev && ev.archive_status) || (reg && reg.status) || "present";
+  return { path, shortHash, archiveStatus };
+}
+
+function resolveThumb(ev) {
+  const { path, shortHash } = resolveSource(ev);
+  if (shortHash && (DATA.thumb_by_hash || {})[shortHash]) {
+    return DATA.thumb_by_hash[shortHash];
+  }
+  const bySrc = DATA.thumb_by_source || {};
+  return bySrc[path] || (ev && bySrc[ev.source_path]) || null;
+}
+
+function archiveStatusBadge(status) {
+  if (status === "missing_from_sources") {
+    return `<span class="badge missing">Missing from sources/ (cached)</span>`;
+  }
+  if (status === "source_modified_reverify") {
+    return `<span class="badge modified">Source modified — re-verify</span>`;
+  }
+  return "";
+}
+
 function openCitation(claimId, evIdx) {
   const cl = (DATA.claims || []).find(c => c.id === claimId);
   if (!cl) return;
   const ev = visibleEvidence(cl)[evIdx];
   if (!ev) return;
   document.getElementById("citTitle").textContent = `${cl.subject} — ${cl.claim_type}`;
-  const thumb = (DATA.thumb_by_source || {})[ev.source_path];
-  let html = `<p><span class="badge">${ev.source_class || "Source"}</span> <span class="badge">${ev.origin || "user_archive"}</span> <span class="badge">${ev.review_status || "approved"}</span></p>`;
-  html += `<p class="muted"><strong>Path:</strong> <code>${ev.source_path || ""}</code><br/><strong>Locator:</strong> ${ev.locator || "N/A"}</p>`;
+  const { path, shortHash, archiveStatus } = resolveSource(ev);
+  const thumb = resolveThumb(ev);
+  let html = `<p><span class="badge">${ev.source_class || "Source"}</span> <span class="badge">${ev.origin || "user_archive"}</span> <span class="badge">${ev.review_status || "approved"}</span>${archiveStatusBadge(archiveStatus)}</p>`;
+  html += `<p class="muted"><strong>Path:</strong> <code>${path}</code>${shortHash ? ` <span class="muted">(${shortHash})</span>` : ""}<br/><strong>Locator:</strong> ${ev.locator || "N/A"}</p>`;
   if (ev.quote) html += `<blockquote>"${ev.quote}"</blockquote>`;
   if (thumb) html += `<img class="thumb-preview" src="thumbs/${thumb}" alt="Source scan preview" />`;
   document.getElementById("citBody").innerHTML = html;
@@ -295,11 +364,13 @@ function renderOverview(root) {
   const claims = activeClaims();
   const strong = claims.filter(c => c.tier === "STRONG").length;
   const openConf = (DATA.contradictions || []).filter(x => x.status !== "resolved").length;
+  const ah = DATA.archive_health || {};
+  const delNote = ah.deleted_files_count ? ` · ${ah.deleted_files_count} tombstoned` : "";
   let html = `<div class="grid">
     <div class="card"><h3>People</h3><p style="font-size:1.8rem;margin:0">${(DATA.people || []).length}</p><p class="muted">Resolved individuals</p></div>
     <div class="card"><h3>Audited Claims</h3><p style="font-size:1.8rem;margin:0">${claims.length}</p><p class="muted">${strong} STRONG (85-100 GPS)</p></div>
     <div class="card"><h3>Open Conflicts</h3><p style="font-size:1.8rem;margin:0">${openConf}</p><p class="muted">Tracked transparently</p></div>
-    <div class="card"><h3>Archive Files</h3><p style="font-size:1.8rem;margin:0">${(DATA.archive_health || {}).total_real_files || 0}</p><p class="muted">100% accounted for</p></div>
+    <div class="card"><h3>Archive Files</h3><p style="font-size:1.8rem;margin:0">${ah.total_real_files || 0}</p><p class="muted">100% accounted for${delNote}</p></div>
   </div>`;
   if (DATA.goals) html += `<div class="card" style="margin-top:1rem"><h3>Research Scope</h3><pre style="white-space:pre-wrap;font-family:inherit">${DATA.goals}</pre></div>`;
   html += `<h2 style="margin-top:1.5rem">Pedigree Connections</h2><div class="grid">`;
@@ -325,7 +396,13 @@ function renderPeople(root) {
       const tc = tierClass(cl.tier);
       const evs = visibleEvidence(cl);
       const hasRes = evs.some(e => e.origin === "agent_research");
-      const btns = evs.map((e, i) => `<button class="cit-btn" onclick="openCitation('${cl.id}', ${i})">[${i+1}] ${e.source_path ? e.source_path.split('/').pop() : e.source_id}</button>`).join("");
+      const btns = evs.map((e, i) => {
+        const { path, archiveStatus } = resolveSource(e);
+        const label = path ? path.split('/').pop() : e.source_id;
+        const warnCls = archiveStatus !== "present" ? " cit-warn" : "";
+        const warnPrefix = archiveStatus === "missing_from_sources" ? "⚠ " : (archiveStatus === "source_modified_reverify" ? "↻ " : "");
+        return `<button class="cit-btn${warnCls}" onclick="openCitation('${cl.id}', ${i})">[${i+1}] ${warnPrefix}${label}</button>`;
+      }).join("");
       html += `<div class="card tier-${tc}" style="margin-top:0.5rem"><span class="badge ${tc}">${cl.score}/100 ${cl.tier}</span>${hasRes ? '<span class="badge research">Includes Agent Research</span>' : ''}<strong>${cl.claim_type}:</strong> ${cl.assertion}<div>${btns}</div></div>`;
     }
     html += `</div>`;
@@ -370,7 +447,7 @@ render();
 """
 
 
-def build_story_site(workspace: str, out_dir: str | None = None) -> dict:
+def build_story_site(workspace: str, out_dir: str | None = None, quiet: bool = False) -> dict:
     ws = os.path.abspath(workspace)
     out = os.path.abspath(out_dir or os.path.join(ws, "06_published", "family_story"))
     os.makedirs(out, exist_ok=True)
@@ -380,7 +457,8 @@ def build_story_site(workspace: str, out_dir: str | None = None) -> dict:
     os.makedirs(thumbs_out, exist_ok=True)
     thumbs_src = os.path.join(ws, "02_extractions", "thumbs")
     copied_thumbs = 0
-    for _, fname in bundle.get("thumb_by_source", {}).items():
+    thumb_files = set(bundle.get("thumb_by_source", {}).values()) | set(bundle.get("thumb_by_hash", {}).values())
+    for fname in sorted(thumb_files):
         sp = os.path.join(thumbs_src, fname)
         if os.path.isfile(sp):
             shutil.copy2(sp, os.path.join(thumbs_out, fname))
@@ -396,7 +474,7 @@ def build_story_site(workspace: str, out_dir: str | None = None) -> dict:
         f.write("window.FAMILY_STORY_DATA = " + json.dumps(bundle, ensure_ascii=False) + ";\n")
 
     pii_files = bundle["archive_health"].get("pii_warning_files", [])
-    if pii_files:
+    if pii_files and not quiet:
         print(f"PII WARNING BEFORE SHARING: {len(pii_files)} source file(s) flagged with possible SSN/account numbers.")
     return {"out_dir": out, "people": len(bundle["people"]), "claims": len(bundle["claims"]), "thumbs_copied": copied_thumbs, "pii_warnings": len(pii_files)}
 

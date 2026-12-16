@@ -17,6 +17,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import gps_math  # noqa: E402
+import source_registry  # noqa: E402
 import state_graph  # noqa: E402
 
 
@@ -42,18 +43,31 @@ JARGON_PATTERNS = [
 ]
 
 
-def check_report_text(workspace: str, report_text: str, errors: list[str], warnings: list[str]) -> tuple[int, int]:
+def check_report_text(
+    workspace: str,
+    report_text: str,
+    errors: list[str],
+    warnings: list[str],
+    tombstoned_paths: set[str] | None = None,
+) -> tuple[int, int]:
+    tombstoned_paths = tombstoned_paths or set()
     lines = report_text.splitlines()
     raw_refs = re.findall(r"`((?:sources|research_sources)/[^`]+)`", report_text)
     real_refs = [r for r in raw_refs if r not in ("sources/...", "sources/", "research_sources/...", "research_sources/")]
     bad_paths = []
+    tomb_report_paths = []
     for raw in real_refs:
         p = raw.replace("\\|", "|")
         full = os.path.join(workspace, p)
         if not (os.path.isfile(full) or os.path.isdir(full)):
-            bad_paths.append(p)
+            if source_registry.norm_nfc(p) in tombstoned_paths:
+                tomb_report_paths.append(p)
+            else:
+                bad_paths.append(p)
     if bad_paths:
         errors.append(f"BROKEN REPORT PATHS ({len(bad_paths)}): {bad_paths[:10]}")
+    if tomb_report_paths:
+        warnings.append(f"TOMBSTONED REPORT PATHS ({len(tomb_report_paths)} missing from sources/, cached extractions preserved): {tomb_report_paths[:5]}")
 
     for pat in (r"`extracted/", r"`contradictions/", r"`gaps/", r"`knowledge/"):
         hits = re.findall(pat, report_text)
@@ -133,12 +147,14 @@ def verify_workspace(ws: str, report_path: str | None = None) -> int:
         default_rep = os.path.join(ws, "06_published", "AUDIT_REPORT.md")
         report_path = default_rep if os.path.isfile(default_rep) else None
 
+    tombstoned_shas, tombstoned_paths, registry = source_registry.get_tombstoned_info(ws)
+
     report_text = ""
     refs_checked = 0
     if report_path and os.path.isfile(report_path):
         with open(report_path, "r", encoding="utf-8") as rf:
             report_text = rf.read()
-        refs_checked, _ = check_report_text(ws, report_text, errors, warnings)
+        refs_checked, _ = check_report_text(ws, report_text, errors, warnings, tombstoned_paths=tombstoned_paths)
 
     # Claims + GPS + Anti-Inflation + DNA
     claims = state_graph.read_jsonl(claims_path)
@@ -150,13 +166,34 @@ def verify_workspace(ws: str, report_path: str | None = None) -> int:
         cid = cl.get("id", "?")
         for ev in cl.get("evidence", []):
             sp = ev.get("source_path", "")
+            sha = ev.get("sha256", "")
             if sp.startswith(("sources/", "research_sources/")):
                 full = os.path.join(ws, sp)
                 if not (os.path.isfile(full) or os.path.isdir(full)):
-                    errors.append(f"BROKEN CLAIM SOURCE PATH on {cid}: {sp}")
+                    if sha and sha in tombstoned_shas:
+                        if ev.get("archive_status") in ("missing_from_sources", "source_modified_reverify"):
+                            warnings.append(f"Claim {cid} cites {ev['archive_status']} source: {sp}")
+                        else:
+                            errors.append(f"Claim {cid} cites tombstoned source without archive_status flag: {sp} (run `gw sync-sources`)")
+                    else:
+                        errors.append(f"BROKEN CLAIM SOURCE PATH on {cid}: {sp}")
         weak = cl.get("weaknesses", "") or ""
         if re.search(r"\b(?:this shard|this partition|packet_|analyst-)\b", weak, re.I):
             errors.append(f"SHARD-BLIND WEAKNESS on {cid}: {weak[:100]}")
+
+    # DNA matches source path check
+    dna_path = os.path.join(ws, "03_knowledge", "ledger", "dna_matches.jsonl")
+    for dm in state_graph.read_jsonl(dna_path):
+        did = dm.get("id", "?")
+        sp = dm.get("source_path", "")
+        sha = dm.get("sha256", "")
+        if sp and sp.startswith(("sources/", "research_sources/")):
+            full = os.path.join(ws, sp)
+            if not (os.path.isfile(full) or os.path.isdir(full)):
+                if sha and sha in tombstoned_shas and dm.get("archive_status") in ("missing_from_sources", "source_modified_reverify"):
+                    warnings.append(f"DNA match {did} cites {dm['archive_status']} source: {sp}")
+                else:
+                    errors.append(f"BROKEN DNA SOURCE PATH on {did}: {sp}")
 
     # Contradictions (Dual-Source Law)
     contra_count = 0
@@ -182,10 +219,17 @@ def verify_workspace(ws: str, report_path: str | None = None) -> int:
                     errors.append(f"CONTRADICTION {xid} SIDE {s_idx} HAS 0 SOURCES")
                 for sc in srcs:
                     sp = sc.get("source_path", "")
+                    sha = sc.get("sha256", "")
                     if sp.startswith(("sources/", "research_sources/")):
                         full = os.path.join(ws, sp)
                         if not (os.path.isfile(full) or os.path.isdir(full)):
-                            errors.append(f"BROKEN CONTRADICTION SOURCE PATH on {xid}: {sp}")
+                            if sha and sha in tombstoned_shas:
+                                if sc.get("archive_status") in ("missing_from_sources", "source_modified_reverify"):
+                                    warnings.append(f"Contradiction {xid} cites {sc['archive_status']} source: {sp}")
+                                else:
+                                    errors.append(f"Contradiction {xid} cites tombstoned source without archive_status flag: {sp}")
+                            else:
+                                errors.append(f"BROKEN CONTRADICTION SOURCE PATH on {xid}: {sp}")
 
     # Human decision lock integrity
     decisions = state_graph.read_jsonl(decisions_path)
@@ -206,6 +250,15 @@ def verify_workspace(ws: str, report_path: str | None = None) -> int:
     pii_files: list[dict] = []
     if os.path.isfile(manifest_path):
         pii_files = check_manifest_health(manifest_path, report_text, errors, warnings)
+        if registry:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                man_live = json.load(mf).get("files", [])
+            live_ids = [r.get("id", "") for r in man_live]
+            if len(live_ids) != len(set(live_ids)):
+                errors.append("DUPLICATE FILE IDs IN MANIFEST")
+            max_id = max((source_registry.parse_id_num(i) for i in live_ids), default=0)
+            if int(registry.get("next_id_num", 0)) <= max_id:
+                errors.append(f"SOURCE REGISTRY next_id_num ({registry.get('next_id_num')}) <= max live ID ({max_id})")
 
     print("=== GENEALOGY WORKFORCE VERIFICATION SUMMARY ===")
     print(f"Report citations verified: {refs_checked} | Claims verified: {len(claims)} | Contradictions verified: {contra_count}")

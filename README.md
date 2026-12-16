@@ -16,7 +16,7 @@ Place your raw original files under `sources/` (strictly read-only) and run the 
 ├── sources/                 # READ-ONLY: your original archive
 ├── research_sources/        # APPEND-ONLY: artifacts captured by Research Agents (RES-YYYY-NNNN/)
 ├── human_input/             # NEVER OVERWRITTEN: goals.md, testimony.md, decisions.jsonl
-├── 01_catalog/              # Deterministic manifest.json, dedup_groups.json, state.json, raw_text/
+├── 01_catalog/              # Deterministic manifest.json, source_registry.json, dedup_groups.json, state.json, raw_text/
 ├── 02_extractions/          # Content-addressed SHA-256 cache (by_hash/<sha12>.md) & <=90KB thumbs/
 ├── 03_knowledge/            # Living entity wiki (people/, families/, places/) + canonical ledger/*.jsonl
 ├── 04_audit/                # Contradictions (X-###.md), weak claims, merge queue, proof_arguments/
@@ -28,7 +28,8 @@ Place your raw original files under `sources/` (strictly read-only) and run the 
 Zero external Python dependencies beyond Pillow (`PIL`) + Poppler (`pdftotext`, `pdffonts`, `pdfimages`, `pdftoppm`). Optional accelerators: `GEMINI_API_KEY` (fast parallel multimodal extraction via Gemini REST API) and `whisper` (local bulk audio transcription).
 
 - `python3 cli/gw.py init --workspace <dir>` — Initialize non-destructive workspace directories and starter `human_input/` files.
-- `python3 cli/gw.py ingest --workspace <dir>` — Zero-loss ingestion of `sources/` + `research_sources/`, SHA-256 dedup, magic-byte checks, GEDCOM parsing, and PII scanning.
+- `python3 cli/gw.py ingest --workspace <dir>` — Zero-loss content-addressed ingestion of `sources/` + `research_sources/`, permanent monotonic IDs via `source_registry.json`, SHA-256 dedup, magic-byte checks, GEDCOM parsing, and PII scanning (supports `--fast` and `--dry-run`).
+- `python3 cli/gw.py sync-sources --workspace <dir> [--dry-run] [--fast] [--rebuild]` — Post-sync reconciliation after syncing a remote folder (e.g. Google Drive) into `sources/`: tracks moved/renamed files without re-OCR, handles path swaps safely, catalogs new files, tombstones deleted/modified files non-destructively, resurrects restored files with original IDs, and propagates path updates across all ledgers and published outputs.
 - `python3 cli/gw.py media-extract --workspace <dir>` — Resumable eager 100% media/scan/audio extraction keyed by SHA-256 (uses `GEMINI_API_KEY` when present, local `whisper`, or generates `<=90 KB` thumbnails + subagent queue).
 - `python3 cli/gw.py thumb <src> <dst.jpg> [page]` — Payload-safe grayscale JPEG thumbnailer with EXIF auto-rotation and `--quadrant` / `--crop`.
 - `python3 cli/gw.py sync-state --workspace <dir>` — Compute dirty hashes/entities and replay `human_input/decisions.jsonl` deterministically, regenerating Markdown index dashboards.

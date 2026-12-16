@@ -4,6 +4,7 @@ End-to-End Verification Suite for the `genealogy-workforce` CLI & Workbench Serv
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -245,6 +246,135 @@ def main():
         # Ensure sources/ originals were never altered
         with open(os.path.join(ws, "sources", "folder_a", "john_doe_death_cert.txt"), "r", encoding="utf-8") as f:
             assert f.read() == vital_txt
+
+        # 9. Source Sync Resilience E2E (moves, swaps, partial dup delete, deletion/resurrection, in-place edit)
+        # Attach source_path to DNA match (without sha256) to verify automatic backfill
+        with open(os.path.join(ws, "03_knowledge", "ledger", "dna_matches.jsonl"), "w", encoding="utf-8") as dnf:
+            dnf.write(json.dumps({
+                "id": "DNA-0001", "tester_id": "P-0000", "match_name": "Cousin B",
+                "shared_cm": 210.0, "predicted_relationship": "2c",
+                "triangulated_group": "TG-1", "plausibility": "plausible",
+                "source_path": "sources/folder_b/family_essay.txt",
+            }) + "\n")
+
+        # Record original IDs before any moves
+        with open(man_path, "r", encoding="utf-8") as mf:
+            man_before = json.load(mf)
+        by_path_before = {r["workspace_path"]: r for r in man_before["files"]}
+        death_id = by_path_before["sources/folder_a/john_doe_death_cert.txt"]["id"]
+        death_sha = by_path_before["sources/folder_a/john_doe_death_cert.txt"]["sha256"]
+        dup_id = by_path_before["sources/folder_b/john_doe_death_copy.txt"]["id"]
+        essay_id = by_path_before["sources/folder_b/family_essay.txt"]["id"]
+        essay_sha = by_path_before["sources/folder_b/family_essay.txt"]["sha256"]
+
+        # 9a. Move folder_a/john_doe_death_cert.txt AND swap with folder_b/family_essay.txt!
+        # First delete the duplicate copy in folder_b so death_cert is unique, then swap paths!
+        os.unlink(os.path.join(ws, "sources", "folder_b", "john_doe_death_copy.txt"))
+        tmp_swap = os.path.join(ws, "sources", "_swap_tmp.txt")
+        shutil.move(os.path.join(ws, "sources", "folder_a", "john_doe_death_cert.txt"), tmp_swap)
+        shutil.move(os.path.join(ws, "sources", "folder_b", "family_essay.txt"), os.path.join(ws, "sources", "folder_a", "john_doe_death_cert.txt"))
+        shutil.move(tmp_swap, os.path.join(ws, "sources", "folder_b", "family_essay.txt"))
+
+        # Dry-run must NOT mutate manifest or ledgers
+        dry_out = run_gw("sync-sources", "--workspace", ws, "--dry-run", "--json")
+        dry_summary = json.loads(dry_out.stdout)
+        assert dry_summary["counts"]["moved"] == 2, f"Expected 2 moves, got {dry_summary['counts']}"
+        assert dry_summary["counts"]["partial_duplicate_deleted"] == 1
+
+        # Apply sync-sources --rebuild
+        sync_out = run_gw("sync-sources", "--workspace", ws, "--rebuild", "--json")
+        sync_summary = json.loads(sync_out.stdout)
+        assert sync_summary["counts"]["moved"] == 2
+        assert sync_summary["counts"]["partial_duplicate_deleted"] == 1
+        assert sync_summary["counts"]["modified_in_place"] == 0
+
+        # Permanent IDs preserved across swap!
+        with open(man_path, "r", encoding="utf-8") as mf:
+            man_swapped = json.load(mf)
+        by_id_swapped = {r["id"]: r for r in man_swapped["files"]}
+        assert by_id_swapped[death_id]["sha256"] == death_sha
+        assert by_id_swapped[death_id]["workspace_path"] == "sources/folder_b/family_essay.txt"
+        assert by_id_swapped[essay_id]["sha256"] == essay_sha
+        assert by_id_swapped[essay_id]["workspace_path"] == "sources/folder_a/john_doe_death_cert.txt"
+        assert dup_id not in by_id_swapped
+
+        # Claims, DNA (with backfilled sha256!), Contradictions, AUDIT_REPORT, GEDCOM all swapped cleanly!
+        with open(os.path.join(ws, "03_knowledge", "ledger", "claims.jsonl"), "r", encoding="utf-8") as cf:
+            c1_sw = json.loads(cf.readline())
+        assert c1_sw["evidence"][0]["source_path"] == "sources/folder_b/family_essay.txt"
+        with open(os.path.join(ws, "03_knowledge", "ledger", "dna_matches.jsonl"), "r", encoding="utf-8") as dnf:
+            d1_sw = json.loads(dnf.readline())
+        assert d1_sw["sha256"] == essay_sha
+        assert d1_sw["source_path"] == "sources/folder_a/john_doe_death_cert.txt"
+        with open(os.path.join(ws, "06_published", "AUDIT_REPORT.md"), "r", encoding="utf-8") as rf:
+            assert "`sources/folder_b/family_essay.txt`" in rf.read()
+        run_gw("verify", "--workspace", ws)
+
+        # 9b. Full deletion of cited death_cert (now at folder_b/family_essay.txt) -> non-destructive tombstone!
+        saved_death_bytes = open(os.path.join(ws, "sources", "folder_b", "family_essay.txt"), "rb").read()
+        os.unlink(os.path.join(ws, "sources", "folder_b", "family_essay.txt"))
+        del_out = run_gw("sync-sources", "--workspace", ws, "--rebuild", "--json")
+        del_summary = json.loads(del_out.stdout)
+        assert del_summary["counts"]["deleted"] == 1
+        assert del_summary["deleted_files_count"] == 1
+
+        # Cached extraction & claim quote preserved, archive_status flagged, verify PASSES with warning!
+        bh_death = os.path.join(ws, "02_extractions", "by_hash", f"{death_sha[:12]}.md")
+        assert os.path.isfile(bh_death)
+        assert 'archive_status: "missing_from_sources"' in open(bh_death, encoding="utf-8").read()
+        with open(os.path.join(ws, "03_knowledge", "ledger", "claims.jsonl"), "r", encoding="utf-8") as cf:
+            c1_del = json.loads(cf.readline())
+        assert c1_del["evidence"][0]["archive_status"] == "missing_from_sources"
+        assert c1_del["evidence"][0]["quote"] == "Date of Death: April 12, 1923"
+        v_del = run_gw("verify", "--workspace", ws)
+        assert "ALL AUTOMATED VERIFICATION CHECKS PASSED (0 ERRORS)!" in v_del.stdout
+        with open(os.path.join(ws, "01_catalog", "state.json"), "r", encoding="utf-8") as sf:
+            st_del = json.load(sf)
+        assert death_sha in st_del.get("cited_missing_hashes", [])
+        assert "P-0001" in st_del.get("dirty_people", [])
+
+        # Story site bundle must expose source_by_hash & deleted_files_count
+        story_js_raw = open(os.path.join(ws, "06_published", "family_story", "data.js"), encoding="utf-8").read()
+        story_bundle = json.loads(story_js_raw[len("window.FAMILY_STORY_DATA = "):].strip().rstrip(";"))
+        assert story_bundle["archive_health"]["deleted_files_count"] == 1
+        assert story_bundle["source_by_hash"][death_sha[:12]]["status"] == "missing_from_sources"
+
+        # 9c. Resurrect deleted file at a brand-new folder -> restores original death_id & clears missing flag!
+        os.makedirs(os.path.join(ws, "sources", "restored_folder"), exist_ok=True)
+        restored_rel = "sources/restored_folder/john_doe_death_cert_restored.txt"
+        with open(os.path.join(ws, restored_rel), "wb") as rf:
+            rf.write(saved_death_bytes)
+        res_out = run_gw("sync-sources", "--workspace", ws, "--rebuild", "--json")
+        res_summary = json.loads(res_out.stdout)
+        assert res_summary["counts"]["resurrected"] == 1
+        assert res_summary["deleted_files_count"] == 0
+        with open(man_path, "r", encoding="utf-8") as mf:
+            by_id_res = {r["id"]: r for r in json.load(mf)["files"]}
+        assert by_id_res[death_id]["workspace_path"] == restored_rel
+        with open(os.path.join(ws, "03_knowledge", "ledger", "claims.jsonl"), "r", encoding="utf-8") as cf:
+            c1_res = json.loads(cf.readline())
+        assert c1_res["evidence"][0]["source_path"] == restored_rel
+        assert "archive_status" not in c1_res["evidence"][0]
+        run_gw("verify", "--workspace", ws)
+
+        # 9d. In-place modification of essay (currently at sources/folder_a/john_doe_death_cert.txt)
+        with open(os.path.join(ws, "sources", "folder_a", "john_doe_death_cert.txt"), "w", encoding="utf-8") as ef:
+            ef.write("Family History Essay (2027 revised edition): John Doe died April 12, 1923.\n")
+        mod_out = run_gw("sync-sources", "--workspace", ws, "--rebuild", "--json")
+        mod_summary = json.loads(mod_out.stdout)
+        assert mod_summary["counts"]["modified_in_place"] == 1
+        with open(os.path.join(ws, "03_knowledge", "ledger", "dna_matches.jsonl"), "r", encoding="utf-8") as dnf:
+            d1_mod = json.loads(dnf.readline())
+        assert d1_mod["sha256"] == essay_sha  # original verified hash preserved!
+        assert d1_mod["archive_status"] == "source_modified_reverify"
+        assert d1_mod.get("superseded_by_sha256")
+        run_gw("verify", "--workspace", ws)
+
+        # 9e. Fast idempotent re-run produces 0 changes & uses stat cache
+        fast_out = run_gw("sync-sources", "--workspace", ws, "--fast", "--json")
+        fast_summary = json.loads(fast_out.stdout)
+        assert fast_summary["stat_cache_hits"] >= 4
+        assert all(v == 0 for v in fast_summary["counts"].values())
 
     print("ALL E2E TESTS PASSED!")
 

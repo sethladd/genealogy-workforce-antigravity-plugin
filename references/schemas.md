@@ -91,6 +91,7 @@ notes: "Downloaded original register image resolving birth year."
       "source_class": "Primary Original",
       "origin": "user_archive",
       "review_status": "approved",
+      "archive_status": "present",
       "quote": "Date of Death: April 12, 1923"
     }
   ],
@@ -142,9 +143,24 @@ Allowed `rel_type`: `parent_of`, `spouse_of`, `sibling_of`, `witness_for`, `neig
   "endogamy_caveat": false,
   "plausibility": "plausible",
   "linked_claim_ids": ["C-0012"],
+  "source_id": "SRC-0584",
+  "sha256": "29956fcb000b...",
   "source_path": "sources/dna/leeds_clusters.csv"
 }
 ```
+Always record `sha256` on `dna_matches.jsonl`, `claims.jsonl`, and contradiction `sides[].sources[]` so `gw sync-sources` / `gw ingest` can track files cleanly across moves, renames, and deletions.
+
+---
+
+## 3b. Persistent Content-Addressed Source Registry (`01_catalog/source_registry.json`)
+
+Maintained automatically by `cli/gw.py ingest` and `cli/gw.py sync-sources`:
+- `next_id_num`: monotonic counter ensuring `fXXXX` / `SRC-XXXX` IDs are never renumbered or reused.
+- `by_sha256`: maps every 64-char SHA-256 to its permanent `canonical_id`, `archive_status` (`present` | `deleted` | `superseded`), `live_paths`, `path_history`, `deleted_at`, `superseded_by_sha256`, and `last_entry_snapshot` (enabling zero-loss resurrection if a deleted file returns).
+- `path_redirects`: chained old-path -> current-path redirect map.
+- `stat_cache`: `(size_bytes, mtime_ns, sha256)` for `--fast` syncs.
+- Append-only sync audit log at `01_catalog/sync_history.jsonl` and latest human summary at `01_catalog/last_sync_report.md`.
+- Optional evidence flags written non-destructively when a cited file disappears or changes bytes in place: `archive_status: "missing_from_sources"` or `archive_status: "source_modified_reverify"` (+ `superseded_by_sha256`).
 
 ---
 

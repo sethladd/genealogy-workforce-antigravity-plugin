@@ -18,7 +18,7 @@ Read `~/.gemini/config/plugins/genealogy-workforce/references/gps-and-dna-rubric
    - Emit borderline pairs as `possible_same_as` edges in `03_knowledge/ledger/links.jsonl` so they surface in the Workbench Merge Queue.
 
 2. **BCG DNA Evidence Track (Standards 51-57):**
-   - Parse DNA match tables/notes into `03_knowledge/ledger/dna_matches.jsonl`.
+   - Parse DNA match tables/notes into `03_knowledge/ledger/dna_matches.jsonl` (always record `sha256` and `source_id` alongside `source_path` so file moves stay linked).
    - Validate every shared-cM claim with:
      ```bash
      python3 ~/.gemini/config/plugins/genealogy-workforce/cli/gw.py score-check --dna-cm <cM> --dna-rel <rel> [--triangulated] [--endogamy]

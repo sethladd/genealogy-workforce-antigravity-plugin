@@ -17,10 +17,12 @@ CLI path: `GW=~/.gemini/config/plugins/genealogy-workforce/cli/gw.py`
    ```
    Confirm `sources/` is non-empty. Never modify files inside `sources/`.
 
-2. **Run deterministic zero-loss ingestion:**
+2. **Run deterministic zero-loss ingestion (or post-sync reconciliation):**
    ```bash
    python3 "$GW" ingest --workspace "<ws>"
    ```
+   *(After syncing a remote Google Drive folder where files may have moved, been renamed, added, modified, or deleted, you can preview first with `python3 "$GW" sync-sources --workspace "<ws>" --dry-run`, then run `python3 "$GW" sync-sources --workspace "<ws>" --rebuild`.)*
+   - Permanent monotonic `fXXXX` IDs are tracked by SHA-256 in `01_catalog/source_registry.json`; moved/renamed files keep their IDs and cached extractions without re-OCR, and deleted files are tombstoned non-destructively.
    **Exit Gate:** Inspect `01_catalog/manifest.json` summary:
    - `other_binary == 0`
    - `0` `scanned_pdf` entries with `text_chars > 0`

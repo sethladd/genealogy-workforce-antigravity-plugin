@@ -1,7 +1,7 @@
 {
   "name": "genealogy-workforce",
   "displayName": "Genealogy Workforce",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Multi-agent genealogy workforce for zero-loss raw-source ingestion, BCG GPS/Evidence Explained/DNA auditing, bounded archival research, a static Family Story site, and a localhost Researcher Workbench.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -121,14 +121,29 @@ async function requestResearch(ticketId) {
   setStatus("Queued: " + (data.prompt || ticketId));
 }
 
+function resolveWorkbenchSource(sc) {
+  const shortHash = sc && sc.sha256 ? String(sc.sha256).slice(0, 12) : "";
+  const reg = shortHash ? (STATE.source_by_hash || {})[shortHash] : null;
+  const path = (reg && reg.path) || (sc && sc.source_path) || "";
+  const archiveStatus = (sc && sc.archive_status) || (reg && reg.status) || "present";
+  const thumb = (shortHash && (STATE.thumb_by_hash || {})[shortHash])
+    || (STATE.thumb_by_source || {})[path]
+    || (sc && (STATE.thumb_by_source || {})[sc.source_path])
+    || null;
+  return { path, shortHash, archiveStatus, thumb };
+}
+
 function renderContradictions(root) {
   const items = STATE.contradictions || [];
   if (!items.length) { root.innerHTML = `<div class="card">No contradictions logged.</div>`; return; }
   root.innerHTML = items.map(x => {
     const sides = (x.sides || []).map((s, idx) => {
       const srcs = (s.sources || []).map(sc => {
-        const th = (STATE.thumb_by_source || {})[sc.source_path];
-        return `<div style="margin-top:0.35rem"><code>${sc.source_path || ""}</code> (${sc.locator || ""})<br/><em>"${sc.quote || ""}"</em>${th ? `<img class="thumb" src="/thumb/${th}" />` : ""}</div>`;
+        const { path, archiveStatus, thumb: th } = resolveWorkbenchSource(sc);
+        const stPill = archiveStatus === "missing_from_sources"
+          ? ` <span class="pill CRITICAL">missing from sources/</span>`
+          : (archiveStatus === "source_modified_reverify" ? ` <span class="pill HIGH">source modified — re-verify</span>` : "");
+        return `<div style="margin-top:0.35rem"><code>${path}</code> (${sc.locator || ""})${stPill}<br/><em>"${sc.quote || ""}"</em>${th ? `<img class="thumb" src="/thumb/${th}" />` : ""}</div>`;
       }).join("");
       return `<div class="side"><strong>Side ${idx+1}: ${s.value || ""}</strong>${srcs}</div>`;
     }).join("");
@@ -186,6 +201,9 @@ function renderHealth(root) {
   const pii = ah.pii_warning_files || [];
   const log = STATE.search_log || [];
   let html = `<div class="card"><h3>Archive Health</h3><p>Total real files: <strong>${ah.total_real_files || 0}</strong> | Unique: <strong>${ah.unique_files || 0}</strong> | Exact duplicates: <strong>${ah.exact_duplicates || 0}</strong> | Agent research: <strong>${ah.agent_research_files || 0}</strong></p>`;
+  if (ah.deleted_files_count) {
+    html += `<p style="color:#92400e"><strong>Tombstoned / Missing Sources:</strong> ${ah.deleted_files_count} (${ah.cited_missing_sources_count || 0} cited in claims/contradictions — cached extractions &amp; thumbnails preserved)</p>`;
+  }
   if (pii.length) html += `<p style="color:#991b1b"><strong>PII Warnings (${pii.length}):</strong> ${pii.map(p => p.path).join(", ")}</p>`;
   html += `</div><div class="card"><h3>Anti-Duplication Search Log (${log.length})</h3><table><tr><th>Time</th><th>Ticket</th><th>Person</th><th>Repository</th><th>Query</th><th>Result</th></tr>`;
   html += log.map(r => `<tr><td>${r.ts}</td><td>${r.ticket_id}</td><td>${r.person_id}</td><td>${r.repository}</td><td>${r.query}</td><td>${r.result}</td></tr>`).join("");

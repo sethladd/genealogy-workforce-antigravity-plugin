@@ -58,7 +58,14 @@ from collections import Counter, defaultdict
 from html.parser import HTMLParser
 from PIL import Image
 
-OS_JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini", "icon\r"}
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import source_registry  # noqa: E402
+
+OS_JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini", "icon\r", ".localized"}
+TEMP_SYNC_SUFFIXES = (".tmp", ".part", ".partial", ".gdownload", ".crdownload")
 AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".wma"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".wmv"}
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".gif", ".bmp", ".webp", ".heic"}
@@ -153,7 +160,7 @@ EXPECTED_MAGIC = {
 def is_junk_name(name: str) -> bool:
     base = os.path.basename(name)
     low = base.lower()
-    if low in OS_JUNK_NAMES or base.startswith("._"):
+    if low in OS_JUNK_NAMES or base.startswith("._") or any(low.endswith(s) for s in TEMP_SYNC_SUFFIXES):
         return True
     parts = [p.lower() for p in name.replace("\\", "/").split("/")]
     return "__macosx" in parts
@@ -169,11 +176,13 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
     with open(path, "rb") as f:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
 
 
 def sniff_zip_container(path_or_bytes) -> str:
@@ -2191,26 +2200,36 @@ def parse_simple_yaml(path: str) -> dict:
     return out
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Zero-loss bulk genealogy corpus ingestion (v2).")
-    parser.add_argument("--workspace", help="Workspace root containing sources/ (writes to 01_catalog/)")
-    parser.add_argument("--sources", help="Path to raw sources/ directory (legacy mode)")
-    parser.add_argument("--out", help="Output directory (legacy mode)")
-    args = parser.parse_args()
+def run_ingest_workspace(
+    ws_root: str | None,
+    sources_root: str | None = None,
+    out_root: str | None = None,
+    fast: bool = False,
+    dry_run: bool = False,
+    force_reextract: bool = False,
+    propagate: bool = True,
+    quiet: bool = False,
+) -> dict:
+    """
+    Content-addressed zero-loss ingestion & source-sync reconciliation.
 
-    if args.workspace:
-        ws_root = os.path.abspath(args.workspace)
+    When `ws_root` is provided (standard workspace mode), preserves permanent
+    monotonic `fXXXX` IDs via `01_catalog/source_registry.json`, skips redundant
+    Pass-2 extraction on unchanged/moved files, tombstones deleted/superseded
+    files non-destructively, and propagates path changes across the workspace.
+    """
+    now = source_registry.utc_now_iso()
+    if ws_root:
+        ws_root = os.path.abspath(ws_root)
         sources_root = os.path.join(ws_root, "sources")
         research_root = os.path.join(ws_root, "research_sources")
         out_root = os.path.join(ws_root, "01_catalog")
         text_subdir_name = "raw_text"
     else:
-        if not args.sources or not args.out:
-            parser.error("Provide either --workspace <dir> OR both --sources <dir> and --out <dir>.")
-        ws_root = None
-        sources_root = os.path.abspath(args.sources)
+        assert sources_root and out_root
+        sources_root = os.path.abspath(sources_root)
         research_root = None
-        out_root = os.path.abspath(args.out)
+        out_root = os.path.abspath(out_root)
         text_subdir_name = "text"
 
     if not os.path.isdir(sources_root):
@@ -2220,17 +2239,35 @@ def main():
     text_dir = os.path.join(out_root, text_subdir_name)
     media_dir = os.path.join(out_root, "docx_media")
     zip_unique_dir = os.path.join(out_root, "zip_unique")
-    os.makedirs(text_dir, exist_ok=True)
-    os.makedirs(media_dir, exist_ok=True)
-    os.makedirs(zip_unique_dir, exist_ok=True)
+    if not dry_run:
+        os.makedirs(text_dir, exist_ok=True)
+        os.makedirs(media_dir, exist_ok=True)
+        os.makedirs(zip_unique_dir, exist_ok=True)
+
+    prev_manifest = None
+    manifest_path = os.path.join(out_root, "manifest.json")
+    if ws_root and os.path.isfile(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as mf:
+            prev_manifest = json.load(mf)
+
+    registry = None
+    registry_bootstrapped = False
+    stat_cache: dict = {}
+    if ws_root:
+        registry, registry_bootstrapped = source_registry.load_or_init_registry(ws_root, prev_manifest, now)
+        stat_cache = registry.get("stat_cache", {})
 
     excluded_junk = []
     excluded_locks = []
     empty_dirs = []
     junk_only_dirs = []
+    broken_symlinks = []
     file_entries = []
+    hashed_count = 0
+    cache_hits = 0
 
     def walk_root(root_dir: str, origin: str):
+        nonlocal hashed_count, cache_hits
         if not root_dir or not os.path.isdir(root_dir):
             return
         for dirpath, dirnames, filenames in os.walk(root_dir):
@@ -2238,7 +2275,7 @@ def main():
             kept_dirs = []
             for dn in dirnames:
                 if dn.lower() == "__macosx":
-                    rel_j = os.path.relpath(os.path.join(dirpath, dn), root_dir).replace("\\", "/") + "/"
+                    rel_j = source_registry.norm_nfc(os.path.relpath(os.path.join(dirpath, dn), root_dir)) + "/"
                     excluded_junk.append(rel_j if origin == "user_archive" else f"research_sources/{rel_j}")
                 else:
                     kept_dirs.append(dn)
@@ -2250,7 +2287,11 @@ def main():
             for fn in filenames:
                 if origin == "agent_research" and fn == "provenance.yaml":
                     continue
-                rel = os.path.relpath(os.path.join(dirpath, fn), root_dir).replace("\\", "/")
+                full = os.path.join(dirpath, fn)
+                rel = source_registry.norm_nfc(os.path.relpath(full, root_dir))
+                if os.path.islink(full) and not os.path.exists(full):
+                    broken_symlinks.append(f"sources/{rel}" if origin == "user_archive" else f"research_sources/{rel}")
+                    continue
                 if is_junk_name(rel):
                     excluded_junk.append(rel if origin == "user_archive" else f"research_sources/{rel}")
                     skipped_here += 1
@@ -2263,18 +2304,38 @@ def main():
                 prov = {}
                 if origin == "agent_research":
                     prov = parse_simple_yaml(os.path.join(dirpath, "provenance.yaml"))
+                wp = f"sources/{rel}" if origin == "user_archive" else f"research_sources/{rel}"
+                st = os.stat(full)
+                size_bytes = st.st_size
+                mtime_ns = st.st_mtime_ns
+                cached = stat_cache.get(wp) if origin == "user_archive" else None
+                if (
+                    fast
+                    and cached is not None
+                    and cached.get("size_bytes") == size_bytes
+                    and cached.get("mtime_ns") == mtime_ns
+                    and cached.get("sha256")
+                ):
+                    digest = cached["sha256"]
+                    cache_hits += 1
+                else:
+                    digest = sha256_file(full)
+                    hashed_count += 1
                 file_entries.append({
                     "rel": rel,
-                    "full": os.path.join(root_dir, rel),
+                    "full": full,
                     "origin": origin,
-                    "workspace_path": f"sources/{rel}" if origin == "user_archive" else f"research_sources/{rel}",
+                    "workspace_path": wp,
                     "review_status": "approved" if origin == "user_archive" else prov.get("review_status", "unreviewed"),
                     "research_id": prov.get("id", ""),
                     "research_url": prov.get("url", ""),
+                    "size_bytes": size_bytes,
+                    "mtime_ns": mtime_ns,
+                    "sha256": digest,
                 })
 
             if not visible_files and not dirnames and dirpath != root_dir and origin == "user_archive":
-                rel_d = os.path.relpath(dirpath, root_dir).replace("\\", "/")
+                rel_d = source_registry.norm_nfc(os.path.relpath(dirpath, root_dir))
                 if skipped_here == 0:
                     empty_dirs.append(rel_d)
                 else:
@@ -2284,82 +2345,183 @@ def main():
     if research_root and os.path.isdir(research_root):
         walk_root(research_root, "agent_research")
 
-    # Pass 1: Hash, deep magic-byte sniff, and comprehensive mismatch flagging
-    hash_to_canon = {}
-    hash_counts = Counter()
+    # Pass 1: Content-addressed ID assignment & reconciliation (or legacy sequential mode)
     records = []
+    full_by_rec_id: dict[str, str] = {}
+    extract_needed_ids: set[str] = set()
+    reconcile = None
+    hash_counts = Counter(fe["sha256"] for fe in file_entries)
 
-    for idx, fe in enumerate(file_entries, 1):
-        fid = f"f{idx:04d}"
-        rel = fe["rel"]
-        full = fe["full"]
-        ext = os.path.splitext(rel)[1].lower()
-        norm_ext = re.sub(r"\(\d+\)$", "", ext)
-        size_bytes = os.path.getsize(full)
-        digest = sha256_file(full)
-        magic = detect_magic(full)
-        hash_counts[digest] += 1
-        if digest not in hash_to_canon:
-            hash_to_canon[digest] = (fid, rel, fe["workspace_path"])
-            is_dup = False
-            dup_of = None
-        else:
-            is_dup = True
-            dup_of = hash_to_canon[digest][1]
+    if ws_root and registry is not None:
+        reconcile = source_registry.reconcile_scanned_files(ws_root, prev_manifest, registry, file_entries, now)
+        all_loose_hashes = set(reconcile["disk_by_path"][wp]["sha256"] for wp in reconcile["disk_by_path"])
 
-        rec = {
-            "id": fid,
-            "rel_path": rel,
-            "workspace_path": fe["workspace_path"],
-            "origin": fe["origin"],
-            "review_status": fe["review_status"],
-            "research_id": fe["research_id"],
-            "research_url": fe["research_url"],
-            "folder_group": folder_group_for(rel),
-            "ext": ext,
-            "norm_ext": norm_ext,
-            "magic": magic,
-            "size_bytes": size_bytes,
-            "sha256": digest,
-            "canonical_id": hash_to_canon[digest][0],
-            "is_duplicate": is_dup,
-            "duplicate_of": dup_of,
-            "status": "pending",
-            "flags": [],
-            "warnings": [],
-            "pii_warnings": [],
-            "text_chars": 0,
-            "text_path": "",
-            "pages": 0,
-            "embedded_media_count": 0,
-            "extracted_media": [],
-            "zip_members": [],
-        }
+        for plan in reconcile["plan_entries"]:
+            fid = plan["id"]
+            fe = plan["fe"]
+            rel = fe["rel"]
+            full = fe["full"]
+            ext = os.path.splitext(rel)[1].lower()
+            norm_ext = re.sub(r"\(\d+\)$", "", ext)
+            digest = fe["sha256"]
+            full_by_rec_id[fid] = full
 
-        if norm_ext != ext:
-            rec["flags"].append("malformed_copy_suffix_extension")
+            prev_rec = plan.get("prev_record")
+            can_reuse = (
+                not plan.get("needs_extract", True)
+                and not force_reextract
+                and prev_rec is not None
+            )
+            if can_reuse:
+                # Ensure referenced raw_text still exists on disk if previously extracted
+                tp = prev_rec.get("text_path", "")
+                if tp and not os.path.isfile(os.path.join(out_root, tp)):
+                    can_reuse = False
 
-        if ext == "" and magic != "other":
-            rec["flags"].append(f"missing_extension_actual_{magic}")
-        elif norm_ext in EXPECTED_MAGIC and magic not in EXPECTED_MAGIC[norm_ext]:
-            rec["flags"].append(f"magic_mismatch_ext_{norm_ext.lstrip('.')}_actual_{magic}")
+            if can_reuse:
+                rec = dict(prev_rec)
+                rec["id"] = fid
+                rec["rel_path"] = rel
+                rec["workspace_path"] = fe["workspace_path"]
+                rec["origin"] = fe["origin"]
+                rec["review_status"] = fe["review_status"]
+                rec["research_id"] = fe["research_id"]
+                rec["research_url"] = fe["research_url"]
+                rec["folder_group"] = folder_group_for(rel)
+                rec["ext"] = ext
+                rec["norm_ext"] = norm_ext
+                rec["size_bytes"] = fe["size_bytes"]
+                rec["sha256"] = digest
+                rec["canonical_id"] = plan["canonical_id"]
+                rec["is_duplicate"] = plan["is_duplicate"]
+                rec["duplicate_of"] = plan["duplicate_of"]
+                rec["duplicate_count_in_corpus"] = plan["duplicate_count_in_corpus"]
+                records.append(rec)
+            else:
+                magic = detect_magic(full)
+                rec = {
+                    "id": fid,
+                    "rel_path": rel,
+                    "workspace_path": fe["workspace_path"],
+                    "origin": fe["origin"],
+                    "review_status": fe["review_status"],
+                    "research_id": fe["research_id"],
+                    "research_url": fe["research_url"],
+                    "folder_group": folder_group_for(rel),
+                    "ext": ext,
+                    "norm_ext": norm_ext,
+                    "magic": magic,
+                    "size_bytes": fe["size_bytes"],
+                    "sha256": digest,
+                    "canonical_id": plan["canonical_id"],
+                    "is_duplicate": plan["is_duplicate"],
+                    "duplicate_of": plan["duplicate_of"],
+                    "status": "pending",
+                    "flags": [],
+                    "warnings": [],
+                    "pii_warnings": [],
+                    "text_chars": 0,
+                    "text_path": "",
+                    "pages": 0,
+                    "embedded_media_count": 0,
+                    "extracted_media": [],
+                    "zip_members": [],
+                    "duplicate_count_in_corpus": plan["duplicate_count_in_corpus"],
+                }
+                if plan.get("replaces_id"):
+                    rec["replaces_id"] = plan["replaces_id"]
+                    rec["replaces_sha256"] = plan["replaces_sha256"]
+                if norm_ext != ext:
+                    rec["flags"].append("malformed_copy_suffix_extension")
+                if ext == "" and magic != "other":
+                    rec["flags"].append(f"missing_extension_actual_{magic}")
+                elif norm_ext in EXPECTED_MAGIC and magic not in EXPECTED_MAGIC[norm_ext]:
+                    rec["flags"].append(f"magic_mismatch_ext_{norm_ext.lstrip('.')}_actual_{magic}")
+                records.append(rec)
+                extract_needed_ids.add(fid)
+    else:
+        hash_to_canon = {}
+        for idx, fe in enumerate(file_entries, 1):
+            fid = f"f{idx:04d}"
+            rel = fe["rel"]
+            full = fe["full"]
+            ext = os.path.splitext(rel)[1].lower()
+            norm_ext = re.sub(r"\(\d+\)$", "", ext)
+            digest = fe["sha256"]
+            magic = detect_magic(full)
+            if digest not in hash_to_canon:
+                hash_to_canon[digest] = (fid, rel, fe["workspace_path"])
+                is_dup = False
+                dup_of = None
+            else:
+                is_dup = True
+                dup_of = hash_to_canon[digest][1]
+            rec = {
+                "id": fid,
+                "rel_path": rel,
+                "workspace_path": fe["workspace_path"],
+                "origin": fe["origin"],
+                "review_status": fe["review_status"],
+                "research_id": fe["research_id"],
+                "research_url": fe["research_url"],
+                "folder_group": folder_group_for(rel),
+                "ext": ext,
+                "norm_ext": norm_ext,
+                "magic": magic,
+                "size_bytes": fe["size_bytes"],
+                "sha256": digest,
+                "canonical_id": hash_to_canon[digest][0],
+                "is_duplicate": is_dup,
+                "duplicate_of": dup_of,
+                "status": "pending",
+                "flags": [],
+                "warnings": [],
+                "pii_warnings": [],
+                "text_chars": 0,
+                "text_path": "",
+                "pages": 0,
+                "embedded_media_count": 0,
+                "extracted_media": [],
+                "zip_members": [],
+                "duplicate_count_in_corpus": hash_counts[digest],
+            }
+            if norm_ext != ext:
+                rec["flags"].append("malformed_copy_suffix_extension")
+            if ext == "" and magic != "other":
+                rec["flags"].append(f"missing_extension_actual_{magic}")
+            elif norm_ext in EXPECTED_MAGIC and magic not in EXPECTED_MAGIC[norm_ext]:
+                rec["flags"].append(f"magic_mismatch_ext_{norm_ext.lstrip('.')}_actual_{magic}")
+            records.append(rec)
+            full_by_rec_id[fid] = full
+            extract_needed_ids.add(fid)
+        all_loose_hashes = set(hash_to_canon.keys())
 
-        records.append(rec)
-
+    # Pass 2: True-container dispatch & zero-loss extraction (only for newly added/modified/unextracted files!)
     for rec in records:
-        rec["duplicate_count_in_corpus"] = hash_counts[rec["sha256"]]
-
-    all_loose_hashes = set(hash_to_canon.keys())
-    full_by_id = {fe_idx: fe["full"] for fe_idx, fe in enumerate(file_entries, 1)}
-
-    # Pass 2: True-container dispatch & zero-loss extraction
-    for idx, rec in enumerate(records, 1):
         fid = rec["id"]
-        full = full_by_id[idx]
+        if fid not in extract_needed_ids:
+            continue
+        full = full_by_rec_id[fid]
         ext = rec["norm_ext"]
         magic = rec["magic"]
         text = ""
         text_filename = f"{fid}.txt"
+
+        if dry_run:
+            # Lightweight classification without mutating docx_media/raw_text/zip_unique on disk
+            if ext in AUDIO_EXTS or ext in VIDEO_EXTS:
+                rec["status"] = "audio" if ext in AUDIO_EXTS else "video"
+            elif ext in FTM_EXTS or magic == "ftmb":
+                rec["status"] = "proprietary_binary"
+            elif magic == "pdf" or ext == ".pdf":
+                rec["status"] = "extracted"
+            elif ext in IMG_EXTS or magic in ("jpeg", "png", "gif", "tiff", "webp", "bmp"):
+                rec.update(inspect_and_classify_image(full, rec["rel_path"], magic))
+            elif magic in ("zip_archive", "zip_empty") or ext == ".zip":
+                rec["status"] = "zip_archive"
+            else:
+                rec["status"] = "extracted"
+            continue
 
         try:
             if ext in AUDIO_EXTS or ext in VIDEO_EXTS:
@@ -2498,10 +2660,9 @@ def main():
             rec["text_chars"] = len(text)
             rec["text_path"] = f"{text_subdir_name}/{text_filename}"
             rec["pii_warnings"] = scan_pii(text)
-            if rec["pii_warnings"]:
+            if rec["pii_warnings"] and "pii_warning" not in rec["flags"]:
                 rec["flags"].append("pii_warning")
-            with open(os.path.join(text_dir, text_filename), "w", encoding="utf-8") as tf:
-                tf.write(text)
+            source_registry.atomic_write_text(os.path.join(text_dir, text_filename), text)
 
     # Pass 3: Align image_doc_priority across exact SHA-256 duplicate groups (Defect D2)
     groups_by_hash = defaultdict(list)
@@ -2534,8 +2695,9 @@ def main():
                 "members": [r["workspace_path"] for r in grp],
             }
 
-    with open(os.path.join(out_root, "dedup_groups.json"), "w", encoding="utf-8") as df:
-        json.dump({"duplicate_group_count": len(dedup_groups), "groups": dedup_groups}, df, indent=2)
+    deleted_files_list: list[dict] = []
+    if ws_root and registry is not None and reconcile is not None:
+        deleted_files_list = source_registry.finalize_registry_update(registry, records, reconcile, now)
 
     status_counts = Counter(r["status"] for r in records)
     pii_files = [
@@ -2545,12 +2707,14 @@ def main():
     manifest = {
         "sources_root": sources_root,
         "workspace_root": ws_root,
+        "registry_path": "01_catalog/source_registry.json" if ws_root else "",
         "total_real_files": len(records),
         "unique_files": sum(1 for r in records if not r["is_duplicate"]),
         "exact_duplicates": sum(1 for r in records if r["is_duplicate"]),
         "duplicate_groups": sum(1 for c in hash_counts.values() if c > 1),
         "user_archive_files": sum(1 for r in records if r["origin"] == "user_archive"),
         "agent_research_files": sum(1 for r in records if r["origin"] == "agent_research"),
+        "deleted_files_count": len(deleted_files_list),
         "pii_warning_files": pii_files,
         "status_counts": dict(status_counts),
         "excluded_os_junk_count": len(excluded_junk),
@@ -2559,15 +2723,101 @@ def main():
         "empty_directories": empty_dirs,
         "junk_only_directories": junk_only_dirs,
         "files": records,
+        "deleted_files": deleted_files_list,
     }
 
-    with open(os.path.join(out_root, "manifest.json"), "w", encoding="utf-8") as mf:
-        json.dump(manifest, mf, indent=2)
+    artifacts_updated = {}
+    if not dry_run:
+        source_registry.atomic_write_json(
+            os.path.join(out_root, "dedup_groups.json"),
+            {"duplicate_group_count": len(dedup_groups), "groups": dedup_groups},
+        )
+        source_registry.atomic_write_json(manifest_path, manifest)
+        if ws_root and registry is not None:
+            source_registry.atomic_write_json(source_registry.registry_path(ws_root), registry)
 
-    print(f"INGESTION v2 COMPLETE: {len(records)} real files ({manifest['unique_files']} unique, {manifest['exact_duplicates']} exact dups across {manifest['duplicate_groups']} groups)")
-    print(f"Excluded: {len(excluded_junk)} OS junk files, {len(excluded_locks)} Office lockfiles; Empty dirs: {len(empty_dirs)} (junk-only: {len(junk_only_dirs)})")
-    print("Status breakdown:", dict(status_counts))
-    if pii_files:
-        print(f"PII WARNING: {len(pii_files)} file(s) contain possible SSN/account numbers (review before sharing).")
-    flag_counts = Counter(fl for r in records for fl in r["flags"])
-    print("Flag summary:", dict(flag_counts))
+    if ws_root and registry is not None and reconcile is not None and propagate:
+        artifacts_updated = source_registry.propagate_reconciliation(
+            ws_root, registry, prev_manifest, manifest, reconcile, now, dry_run=dry_run
+        )
+
+    sync_summary = {
+        "timestamp": now,
+        "dry_run": dry_run,
+        "fast_mode": fast,
+        "registry_bootstrapped": registry_bootstrapped,
+        "total_real_files": manifest["total_real_files"],
+        "unique_files": manifest["unique_files"],
+        "exact_duplicates": manifest["exact_duplicates"],
+        "duplicate_groups": manifest["duplicate_groups"],
+        "deleted_files_count": len(deleted_files_list),
+        "hashed_files": hashed_count,
+        "stat_cache_hits": cache_hits,
+        "extracted_this_run": len(extract_needed_ids),
+        "broken_symlinks": broken_symlinks,
+        "counts": {
+            "moved": len(reconcile["moved_events"]) if reconcile else 0,
+            "added": len(reconcile["added_events"]) if reconcile else len(records),
+            "duplicated": len(reconcile["duplicated_events"]) if reconcile else 0,
+            "partial_duplicate_deleted": len(reconcile["partial_dup_deleted_events"]) if reconcile else 0,
+            "deleted": len(reconcile["deleted_events"]) if reconcile else 0,
+            "modified_in_place": len(reconcile["modified_events"]) if reconcile else 0,
+            "resurrected": len(reconcile["resurrected_events"]) if reconcile else 0,
+        },
+        "artifacts_updated": artifacts_updated,
+        "status_counts": dict(status_counts),
+        "pii_warning_files": pii_files,
+    }
+
+    if not quiet:
+        mode_tag = "DRY-RUN" if dry_run else "COMPLETE"
+        print(f"INGESTION v2 {mode_tag}: {len(records)} real files ({manifest['unique_files']} unique, {manifest['exact_duplicates']} exact dups across {manifest['duplicate_groups']} groups, {len(deleted_files_list)} tombstoned)")
+        if reconcile is not None:
+            c = sync_summary["counts"]
+            print(
+                f"Reconciled: moved={c['moved']}, added={c['added']}, duplicated={c['duplicated']}, "
+                f"partial_dup_deleted={c['partial_duplicate_deleted']}, modified_in_place={c['modified_in_place']}, "
+                f"deleted={c['deleted']}, resurrected={c['resurrected']} "
+                f"(hashed={hashed_count}, cache_hits={cache_hits}, extracted={len(extract_needed_ids)})"
+            )
+        print(f"Excluded: {len(excluded_junk)} OS junk files, {len(excluded_locks)} Office lockfiles; Empty dirs: {len(empty_dirs)} (junk-only: {len(junk_only_dirs)})")
+        print("Status breakdown:", dict(status_counts))
+        if pii_files:
+            print(f"PII WARNING: {len(pii_files)} file(s) contain possible SSN/account numbers (review before sharing).")
+        flag_counts = Counter(fl for r in records for fl in r["flags"])
+        print("Flag summary:", dict(flag_counts))
+
+    return sync_summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Zero-loss bulk genealogy corpus ingestion (v2, content-addressed).")
+    parser.add_argument("--workspace", help="Workspace root containing sources/ (writes to 01_catalog/)")
+    parser.add_argument("--sources", help="Path to raw sources/ directory (legacy mode)")
+    parser.add_argument("--out", help="Output directory (legacy mode)")
+    parser.add_argument("--fast", action="store_true", help="Skip re-hashing unchanged (path, size, mtime) files")
+    parser.add_argument("--dry-run", action="store_true", help="Preview ingestion/reconciliation without writing files")
+    parser.add_argument("--force-reextract", action="store_true", help="Re-run format extraction even on unchanged files")
+    parser.add_argument("--no-propagate", action="store_true", help="Skip propagating moved/deleted paths to downstream ledgers")
+    args = parser.parse_args()
+
+    if args.workspace:
+        run_ingest_workspace(
+            ws_root=args.workspace,
+            fast=args.fast,
+            dry_run=args.dry_run,
+            force_reextract=args.force_reextract,
+            propagate=not args.no_propagate,
+        )
+    else:
+        if not args.sources or not args.out:
+            parser.error("Provide either --workspace <dir> OR both --sources <dir> and --out <dir>.")
+        run_ingest_workspace(
+            ws_root=None,
+            sources_root=args.sources,
+            out_root=args.out,
+            fast=args.fast,
+            dry_run=args.dry_run,
+            force_reextract=True,
+            propagate=False,
+        )

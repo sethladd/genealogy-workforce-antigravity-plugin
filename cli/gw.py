@@ -3,7 +3,7 @@
 Unified CLI Entrypoint (`gw`) for the `genealogy-workforce` plugin.
 
 Subcommands:
-  init | ingest | media-extract | thumb | sync-state | score-check |
+  init | ingest | sync-sources | media-extract | thumb | sync-state | score-check |
   verify | build-story | workbench | export-gedcom | log-search |
   add-research-source | decision
 """
@@ -21,7 +21,8 @@ def dispatch(argv: list[str]) -> None:
             "Usage: gw.py <subcommand> [args...]\n\n"
             "Subcommands:\n"
             "  init                  Initialize non-destructive workspace directories\n"
-            "  ingest                Zero-loss ingestion of sources/ + research_sources/\n"
+            "  ingest                Zero-loss content-addressed ingestion of sources/ + research_sources/\n"
+            "  sync-sources          Reconcile moved, renamed, added, modified, or deleted files in sources/\n"
             "  media-extract         Resumable eager 100% media & text cache extraction\n"
             "  thumb                 Generate <=90KB grayscale JPEG thumbnail\n"
             "  sync-state            Replay human_input/decisions.jsonl, sync DAG & dashboards\n"
@@ -46,6 +47,9 @@ def dispatch(argv: list[str]) -> None:
     elif cmd == "ingest":
         import ingest
         ingest.main()
+    elif cmd == "sync-sources":
+        import source_registry
+        source_registry.main(rest)
     elif cmd == "media-extract":
         import media_extract
         media_extract.main()

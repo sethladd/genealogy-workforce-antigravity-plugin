@@ -75,3 +75,7 @@ Adapted from real production failures caught across 2,476 heterogeneous family a
 ## 18. Overwriting Human Adjudications or Locks
 - **Failure:** Re-running synthesis after adding new sources silently reverts a contradiction or merge the user already locked in the Workbench.
 - **Guard:** `human_input/decisions.jsonl` is append-only and replayed deterministically by `cli/gw.py sync-state`; `verify.py` fails if any locked decision is missing or overridden.
+
+## 19. Remote Source Sync Drift (Folder Renames, File Moves, In-Place Edits & Deletions)
+- **Failure:** Syncing a remote Google Drive folder into `sources/` moves or renames files, deletes duplicates or source files, or modifies files in place. Naive sequential re-ingestion renumbers `fXXXX` IDs, breaks `raw_text/`/`docx_media/`, breaks paths in `claims.jsonl`/`dna_matches.jsonl`/`contradictions/`/`people/`/`AUDIT_REPORT.md`/`family_tree.ged`, drops thumbnails, or causes `verify.py` to fail on tombstoned sources.
+- **Guard:** `cli/source_registry.py` (integrated into `gw ingest` and `gw sync-sources`) keys all file identity by SHA-256 in `01_catalog/source_registry.json`, preserves permanent monotonic `fXXXX` IDs, propagates path moves with swap-safe simultaneous replacement, tombstones deleted/superseded files non-destructively (preserving cached extractions, quotes, and hash-keyed thumbnails), and flags affected people in `01_catalog/state.json`.

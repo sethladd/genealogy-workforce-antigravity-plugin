@@ -22,8 +22,8 @@ Coordinate the end-to-end, source-immutable genealogy pipeline using determinist
    - Activate [`gw-research-sprint`](../gw-research-sprint/SKILL.md) (or [`workflows/research_sprint.py`](../../workflows/research_sprint.py)).
    - Captures discoveries strictly into `research_sources/RES-YYYY-NNNN/`, re-ingests, runs dirty-set incremental re-synthesis (`workflows/incremental_update.py`), re-verifies, and updates `06_published/` with `agent_research / unreviewed` badges.
 
-3. **Human Review / Incremental Update (New Files or Workbench Decisions):**
-   - Run `python3 ~/.gemini/config/plugins/genealogy-workforce/cli/gw.py ingest --workspace <ws>` -> `media-extract` -> `sync-state` -> incremental re-synthesis for `dirty_people` in `01_catalog/state.json` -> `gw verify` -> rebuild `06_published/`.
+3. **Human Review / Remote Source Sync / Incremental Update (Moved, Added, Modified, or Deleted Files & Workbench Decisions):**
+   - Run `python3 ~/.gemini/config/plugins/genealogy-workforce/cli/gw.py sync-sources --workspace <ws> --dry-run` (optional preview) -> `sync-sources --workspace <ws>` -> `media-extract` -> `sync-state` -> incremental re-synthesis for `dirty_people` in `01_catalog/state.json` -> `gw verify` -> rebuild `06_published/` (or run `workflows/incremental_update.py`).
 
 4. **Launch Interactive Researcher Workbench:**
    - Run `python3 ~/.gemini/config/plugins/genealogy-workforce/cli/gw.py workbench --workspace <ws> --port 8765` as a daemon (`IsDaemon: true`) and give the user the `http://127.0.0.1:8765` URL plus the static `06_published/family_story/index.html` path.

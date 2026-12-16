@@ -14,6 +14,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import gps_math  # noqa: E402
+import source_registry  # noqa: E402
 
 
 def utc_now() -> str:
@@ -474,8 +475,22 @@ def compute_state(workspace: str) -> dict:
                 if pid not in hash_to_people[sh]:
                     hash_to_people[sh].append(pid)
 
-    dirty_hashes = sorted(current_hashes - prev_hashes)
-    dirty_people = sorted({pid for h in dirty_hashes for pid in hash_to_people.get(h, [])})
+    citations_by_sha = source_registry.collect_citations_by_sha(ws)
+    tomb_shas, _, _ = source_registry.get_tombstoned_info(ws)
+    missing_source_hashes = sorted(tomb_shas)
+    cited_missing_hashes = sorted(
+        sh for sh in tomb_shas if sh in citations_by_sha and any(citations_by_sha[sh].values())
+    )
+
+    added_hashes = current_hashes - prev_hashes
+    removed_hashes = prev_hashes - current_hashes
+    dirty_hashes = sorted(added_hashes)
+    dirty_people_set = set()
+    for h in added_hashes | removed_hashes:
+        dirty_people_set.update(hash_to_people.get(h, []))
+        if h in citations_by_sha:
+            dirty_people_set.update(citations_by_sha[h].get("people", []))
+    dirty_people = sorted(dirty_people_set)
 
     state = {
         "updated_at": utc_now(),
@@ -484,12 +499,12 @@ def compute_state(workspace: str) -> dict:
         "uncached_unique_hashes": sorted({h[:12] for h in current_hashes} - cached_hashes),
         "dirty_hashes": dirty_hashes,
         "dirty_people": dirty_people,
+        "missing_source_hashes": missing_source_hashes,
+        "cited_missing_hashes": cited_missing_hashes,
         "hash_to_people": hash_to_people,
         "person_to_claims": person_to_claims,
     }
-    os.makedirs(os.path.dirname(state_path), exist_ok=True)
-    with open(state_path, "w", encoding="utf-8") as sf:
-        json.dump(state, sf, indent=2)
+    source_registry.atomic_write_json(state_path, state)
     return state
 
 
