@@ -22,10 +22,10 @@ CLI path: `GW=~/.gemini/config/plugins/genealogy-workforce/cli/gw.py`
    python3 "$GW" log-search --workspace "<ws>" --check --person-id "<P-id>" --repository "<repo>" --query "<query>"
    ```
    If `already_searched: true` and no new clue invalidates the old query, skip it and pick a different repository or clue angle.
-4. **Tiered Search Execution (Max 3 Rounds):**
-   - **Tier 1 (Open Archives):** Use `search_web` across Chronicling America, HathiTrust, Archive.org, public state/national digital archives, and open vital indexes.
-   - **Tier 2 (Optional Supervised Browser):** Only when needed and authorized, invoke the `browser` subagent (`Model: "flash"`) for user-authenticated repositories (FamilySearch, Ancestry, Newspapers.com, Fold3). Pause for user login/CAPTCHA/payment if prompted.
-   - **Tier 3 (Human Action Packet):** If blocked by paywall, sealed records, physical county courthouse, or DNA testing, stop the ticket and write a self-contained request packet in `05_research_log/human_packets/<ticket_id>.md`.
+4. **Best-Fit Search Execution (Max 3 Rounds):**
+   - **Pick the best site/service for the job, and if that one doesn't work, try the next best.** Choose the highest-yield repository for the specific record and jurisdiction across both **free high-value online archives** ([`references/free-online-archives.md`](../../references/free-online-archives.md) — e.g., NYC DORIS, NYS Historic Newspapers, FultonHistory, Reclaim the Records, NY State Military Museum, Michiganology, Chronicling America, HathiTrust, Archive.org, GRO UK, FreeBMD/FreeREG/FreeCEN, Library and Archives Canada, BAnQ Numérique, IrishGenealogy.ie, JRI-Poland, JewishGen, Szukaj w Archiwach, Poznań Project, Landesarchiv Baden-Württemberg, Matricula Online) and **user-authenticated/paid repositories** (FamilySearch, Ancestry, Newspapers.com, Fold3, Findmypast, ScotlandsPeople, PRDH-IGD).
+   - **Direct Access via `search_web` or `browser` (`Model: "flash"`):** Use `search_web` for Google-indexed open sites, and invoke the `browser` subagent for internal-search free archives (where Google `site:` queries miss records) as well as user-authenticated/paid repositories. Pause cleanly for user login/CAPTCHA/payment if prompted, or move to the next-best repository if blocked.
+   - **Human Action Packet (Fallback):** If online repositories are exhausted or blocked by paywalls without user access, paid certificate orders, sealed records, physical county courthouses, or DNA testing/exports, stop the ticket and write a self-contained request packet in `05_research_log/human_packets/<ticket_id>.md`.
 5. **Log Every Search & Capture Found Artifacts:**
    - Log `NIL` / `PAYWALL` / `AUTH_NEEDED` attempts via `gw.py log-search`.
    - Capture every discovered record via `gw.py add-research-source` into `research_sources/RES-YYYY-NNNN/` (never write into `sources/` or edit `03_knowledge/` directly).
