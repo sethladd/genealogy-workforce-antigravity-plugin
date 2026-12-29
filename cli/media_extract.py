@@ -7,7 +7,7 @@ is extracted ONCE regardless of duplicates or incremental re-runs.
 
 Extraction modes (gracefully ordered):
 1. `GEMINI_API_KEY` set (unless `--no-gemini`): parallel REST API calls to Gemini
-   (`GW_GEMINI_MODEL`, default `gemini-2.5-flash`) using inline base64 payloads
+   (`GW_GEMINI_MODEL`, default `gemini-helium`) using inline base64 payloads
    (or downscaled JPEG/PDF page renders via `thumbs.py` for oversized files).
 2. Local `whisper` CLI on PATH (for audio when Gemini API is absent).
 3. Fallback queue (`01_catalog/media_subagent_queue.json`) + <=90KB thumbnails in
@@ -324,7 +324,7 @@ def main():
     os.makedirs(thumbs_dir, exist_ok=True)
 
     api_key = "" if args.no_gemini else os.environ.get("GEMINI_API_KEY", "").strip()
-    model = os.environ.get("GW_GEMINI_MODEL", "gemini-2.5-flash").strip()
+    model = os.environ.get("GW_GEMINI_MODEL", "gemini-helium").strip()
     whisper_bin = shutil.which("whisper") or ""
 
     records = manifest.get("files", [])
