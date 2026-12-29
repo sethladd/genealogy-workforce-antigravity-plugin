@@ -35,9 +35,13 @@ def read_jsonl(path: str) -> list[dict]:
 
 def write_jsonl(path: str, rows: list[dict]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as rf:
+            if rf.read() == content:
+                return
     with open(path, "w", encoding="utf-8") as f:
-        for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        f.write(content)
 
 
 def init_workspace(workspace: str) -> dict:
@@ -162,8 +166,11 @@ def update_md_frontmatter_fields(path: str, updates: dict) -> bool:
         if k not in seen:
             val_str = json.dumps(v) if isinstance(v, (bool, list, dict)) else json.dumps(str(v))
             new_lines.append(f"{k}: {val_str}")
+    new_txt = "---\n" + "\n".join(new_lines) + "\n---\n" + body
+    if new_txt == txt:
+        return True
     with open(path, "w", encoding="utf-8") as f:
-        f.write("---\n" + "\n".join(new_lines) + "\n---\n" + body)
+        f.write(new_txt)
     return True
 
 
@@ -236,13 +243,16 @@ def replay_decisions(workspace: str) -> dict:
                 prov_path = os.path.join(ws, "research_sources", rid, "provenance.yaml")
                 if os.path.isfile(prov_path):
                     with open(prov_path, "r", encoding="utf-8") as pf:
-                        lines = pf.read().splitlines()
+                        orig_prov = pf.read()
+                    lines = orig_prov.splitlines()
                     new_lines = [
                         f"review_status: {st}" if ln.startswith("review_status:") else ln
                         for ln in lines
                     ]
-                    with open(prov_path, "w", encoding="utf-8") as pf:
-                        pf.write("\n".join(new_lines) + "\n")
+                    new_prov = "\n".join(new_lines) + "\n"
+                    if new_prov != orig_prov:
+                        with open(prov_path, "w", encoding="utf-8") as pf:
+                            pf.write(new_prov)
             applied += 1
 
         elif act == "resolve_merge":
@@ -336,6 +346,140 @@ def replay_decisions(workspace: str) -> dict:
     return {"decisions_applied": applied, "research_statuses": res_status_map, "claims_total": len(claims)}
 
 
+def _compute_gps_summary(person_claims: list[dict]) -> dict:
+    scores = [int(c.get("score", 0)) for c in person_claims]
+    return {
+        "claim_count": len(scores),
+        "strong": sum(1 for s in scores if s >= 85),
+        "moderate": sum(1 for s in scores if 65 <= s < 85),
+        "weak": sum(1 for s in scores if 40 <= s < 65),
+        "disputed": sum(1 for s in scores if s < 40),
+        "max_score": max(scores) if scores else 0,
+        "min_score": min(scores) if scores else 0,
+    }
+
+
+def _escape_md_cell(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().replace("|", "\\|")
+
+
+def _format_vital_claims_block(person_claims: list[dict]) -> str:
+    if not person_claims:
+        return "No standalone formal claims recorded on this individual; contextual kinship is preserved in family and link ledgers."
+    rows = [
+        "| Claim ID | Type | Assertion / Value | Score | Tier | Primary Source |",
+        "|---|---|---|---|---|---|",
+    ]
+    for cl in sorted(person_claims, key=lambda x: str(x.get("id", ""))):
+        cid = _escape_md_cell(cl.get("id", "?"))
+        ctype = _escape_md_cell(cl.get("claim_type", ""))
+        val = str(cl.get("value") or "").strip()
+        assertion = str(cl.get("assertion") or "").strip()
+        if val and assertion and val != assertion:
+            desc = f"{val} ({assertion})"
+        else:
+            desc = val or assertion
+        desc = _escape_md_cell(desc)
+        score = int(cl.get("score", 0))
+        tier = _escape_md_cell(cl.get("tier", gps_math.expected_tier(score)))
+        ev_list = cl.get("evidence") or []
+        active_ev = [e for e in ev_list if e.get("review_status") != "quarantined"]
+        primary_ev = active_ev[0] if active_ev else (ev_list[0] if ev_list else {})
+        sp = str(primary_ev.get("source_path") or "").strip()
+        src_cell = f"`{_escape_md_cell(sp)}`" if sp else "—"
+        rows.append(f"| `{cid}` | {ctype} | {desc} | {score} | {tier} | {src_cell} |")
+    return "\n".join(rows)
+
+
+def sync_people_claim_views(workspace: str, claims: list[dict] | None = None) -> dict:
+    """Deterministically sync gps_summary frontmatter and Vital & Biographical Events tables on person pages."""
+    ws = os.path.abspath(workspace)
+    if claims is None:
+        claims = read_jsonl(os.path.join(ws, "03_knowledge", "ledger", "claims.jsonl"))
+    people_dir = os.path.join(ws, "03_knowledge", "people")
+    if not os.path.isdir(people_dir):
+        return {"people_updated": 0}
+
+    claims_by_person: dict[str, list[dict]] = {}
+    for cl in claims:
+        pid = str(cl.get("person_id") or "")
+        if pid:
+            claims_by_person.setdefault(pid, []).append(cl)
+
+    updated = 0
+    heading_re = re.compile(
+        r"(^## Vital & Biographical Events \(GPS Scored Claims\)\n)(.*?)(?=^## |\Z)",
+        re.M | re.S,
+    )
+
+    for fn in sorted(os.listdir(people_dir)):
+        if not fn.endswith(".md") or fn.startswith("_"):
+            continue
+        fp = os.path.join(people_dir, fn)
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            orig_txt = f.read()
+        if not orig_txt.startswith("---\n"):
+            continue
+        end = orig_txt.find("\n---\n", 4)
+        if end == -1:
+            continue
+
+        meta, body = parse_md_frontmatter(fp)
+        pid = str(meta.get("id") or fn[:-3])
+        pclaims = claims_by_person.get(pid, [])
+        expected_gs = _compute_gps_summary(pclaims)
+
+        fm_lines = orig_txt[4:end].splitlines()
+        new_fm_lines = list(fm_lines)
+        fm_changed = False
+        if "gps_summary" in meta or pclaims:
+            cur_gs = meta.get("gps_summary")
+            if cur_gs != expected_gs:
+                val_str = json.dumps(expected_gs)
+                replaced = False
+                for i, ln in enumerate(new_fm_lines):
+                    if ln.startswith("gps_summary:"):
+                        new_fm_lines[i] = f"gps_summary: {val_str}"
+                        replaced = True
+                        break
+                if not replaced:
+                    new_fm_lines.append(f"gps_summary: {val_str}")
+                fm_changed = True
+
+        new_body = body
+        m = heading_re.search(body)
+        if m:
+            sec_raw = m.group(2).strip()
+            sec_lines = [ln.strip() for ln in sec_raw.splitlines() if ln.strip()]
+            is_generated_table = bool(
+                (len(sec_lines) == 1 and sec_lines[0].startswith("No standalone formal claims"))
+                or (sec_lines and sec_lines[0].startswith("| Claim ID |") and all(ln.startswith("|") for ln in sec_lines))
+            )
+            if is_generated_table:
+                expected_block = _format_vital_claims_block(pclaims)
+                if sec_raw != expected_block:
+                    trailing = "\n\n" if m.end() < len(body) else "\n"
+                    new_body = body[: m.start(2)] + "\n" + expected_block + trailing + body[m.end() :]
+        elif pclaims and any(str(c.get("id", "")) not in body for c in pclaims if c.get("id")):
+            expected_block = _format_vital_claims_block(pclaims)
+            new_sec = f"## Vital & Biographical Events (GPS Scored Claims)\n\n{expected_block}\n\n"
+            fam_m = re.search(r"^## Family Connections\b", body, re.M)
+            if fam_m:
+                new_body = body[: fam_m.start()] + new_sec + body[fam_m.start() :]
+            else:
+                sep = "" if body.endswith("\n\n") else ("\n" if body.endswith("\n") else "\n\n")
+                new_body = body + sep + new_sec.rstrip() + "\n"
+
+        if fm_changed or new_body != body:
+            new_txt = "---\n" + "\n".join(new_fm_lines) + "\n---\n" + new_body
+            if new_txt != orig_txt:
+                with open(fp, "w", encoding="utf-8") as f:
+                    f.write(new_txt)
+                updated += 1
+
+    return {"people_updated": updated}
+
+
 def regenerate_dashboards(workspace: str) -> dict:
     """Regenerate readable Markdown index dashboards from canonical SSoT."""
     ws = os.path.abspath(workspace)
@@ -360,6 +504,15 @@ def regenerate_dashboards(workspace: str) -> dict:
             if fn.endswith(".md") and not fn.startswith("_"):
                 meta, _ = parse_md_frontmatter(os.path.join(contras_dir, fn))
                 contras.append({"file": fn, **meta})
+
+    # Proof arguments inventory
+    pa_dir = os.path.join(ws, "04_audit", "proof_arguments")
+    proof_args = []
+    if os.path.isdir(pa_dir):
+        for fn in sorted(os.listdir(pa_dir)):
+            if fn.endswith(".md") and not fn.startswith("_"):
+                meta, _ = parse_md_frontmatter(os.path.join(pa_dir, fn))
+                proof_args.append({"file": fn, **meta})
 
     # 1. 03_knowledge/_index.md
     k_lines = [
@@ -426,7 +579,33 @@ def regenerate_dashboards(workspace: str) -> dict:
     with open(os.path.join(ws, "04_audit", "merge_queue", "_index.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(m_lines) + "\n")
 
-    return {"people": len(people), "claims": len(claims), "weak_claims": len(weak), "contradictions": len(contras), "pending_merges": len(merges)}
+    # 5. 04_audit/proof_arguments/_index.md
+    pa_lines = [
+        "# BCG Proof Arguments Index",
+        "",
+        "| ID | Person | Line | Status | Related Claims | Related Contradictions | Title | File |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for pa in proof_args:
+        rel_c = ", ".join(pa.get("related_claims") or []) if isinstance(pa.get("related_claims"), list) else str(pa.get("related_claims") or "")
+        rel_x = ", ".join(pa.get("related_contradictions") or []) if isinstance(pa.get("related_contradictions"), list) else str(pa.get("related_contradictions") or "")
+        title = _escape_md_cell(pa.get("title", pa["file"]))
+        pa_lines.append(
+            f"| {pa.get('id', '?')} | {pa.get('person_id', '')} | {pa.get('line', '')} | "
+            f"{pa.get('status', '')} | {rel_c} | {rel_x} | {title} | [{pa['file']}](./{pa['file']}) |"
+        )
+    os.makedirs(pa_dir, exist_ok=True)
+    with open(os.path.join(pa_dir, "_index.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(pa_lines) + "\n")
+
+    return {
+        "people": len(people),
+        "claims": len(claims),
+        "weak_claims": len(weak),
+        "contradictions": len(contras),
+        "proof_arguments": len(proof_args),
+        "pending_merges": len(merges),
+    }
 
 
 def compute_state(workspace: str) -> dict:
@@ -510,10 +689,12 @@ def compute_state(workspace: str) -> dict:
 
 def sync_state(workspace: str) -> dict:
     replay_res = replay_decisions(workspace)
+    people_sync = sync_people_claim_views(workspace)
     dash_res = regenerate_dashboards(workspace)
     state_res = compute_state(workspace)
     return {
         "replay": replay_res,
+        "people_sync": people_sync,
         "dashboards": dash_res,
         "dirty_hashes": len(state_res["dirty_hashes"]),
         "uncached_unique_hashes": len(state_res["uncached_unique_hashes"]),

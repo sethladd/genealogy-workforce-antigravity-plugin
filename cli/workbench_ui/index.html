@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Genealogy Workforce · Workflow &amp; Workbench</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 21V9" />
+            <path d="M12 13L7 9" />
+            <path d="M12 11L17 7" />
+            <circle cx="12" cy="6" r="2.5" />
+            <circle cx="6" cy="8" r="2" />
+            <circle cx="18" cy="6" r="2" />
+            <path d="M6 21h12" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1 id="workspaceTitle">Genealogy Workforce</h1>
+            <span id="phasePill" class="phase-pill">Loading…</span>
+          </div>
+          <p id="workspaceSubtitle" class="brand-sub">Workflow guide &amp; researcher workbench</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="verifyPillBtn" class="status-chip" title="View verification gate status">
+          <span class="status-dot"></span>
+          <span id="verifyPillText">Checking…</span>
+        </button>
+        <button id="driveSyncBtn" class="btn btn-subtle hidden" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          <span>Drive Sync</span>
+        </button>
+        <a id="openStoryLink" class="btn btn-primary" href="/story/" target="_blank" rel="noopener">
+          <span>Family Story</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M7 7h10v10"/></svg>
+        </a>
+        <button id="refreshBtn" class="btn btn-icon" type="button" title="Refresh workspace state" aria-label="Refresh workspace state">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <nav class="nav-strip" aria-label="Workbench sections">
+      <div class="nav-inner">
+        <button class="nav-tab active" data-tab="overview" type="button">
+          <span>Workflow Home</span>
+        </button>
+        <button class="nav-tab" data-tab="inbox" type="button">
+          <span>Research Inbox</span>
+          <span id="badge-inbox" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-tab" data-tab="contradictions" type="button">
+          <span>Contradictions</span>
+          <span id="badge-contradictions" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-tab" data-tab="merges" type="button">
+          <span>Merge Queue</span>
+          <span id="badge-merges" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-tab" data-tab="research" type="button">
+          <span>Research &amp; DNA</span>
+          <span id="badge-research" class="nav-badge hidden">0</span>
+        </button>
+        <button class="nav-tab" data-tab="health" type="button">
+          <span>Archive &amp; Publish</span>
+          <span id="badge-health" class="nav-badge hidden">0</span>
+        </button>
+      </div>
+    </nav>
+  </header>
+
+  <section id="consoleDrawer" class="console-drawer hidden" aria-live="polite">
+    <div class="console-inner">
+      <div class="console-head">
+        <div class="console-title-row">
+          <span id="consoleSpinner" class="spinner hidden"></span>
+          <strong id="consoleTitle">Running action…</strong>
+          <span id="consoleBadge" class="pill neutral">Working</span>
+        </div>
+        <div class="console-head-actions">
+          <button id="consoleCopyBtn" class="btn btn-xs btn-subtle" type="button">Copy Output</button>
+          <button id="consoleCloseBtn" class="btn btn-xs btn-ghost" type="button">Dismiss</button>
+        </div>
+      </div>
+      <pre id="consoleBody" class="console-body"></pre>
+    </div>
+  </section>
+
+  <main id="appRoot" class="page-main">
+    <div class="loading-shell">
+      <div class="spinner lg"></div>
+      <p>Reading your genealogy archive…</p>
+    </div>
+  </main>
+
+  <!-- Google Drive Sync Modal -->
+  <div id="driveModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="driveModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="driveModalTitle">Sync from Google Drive</h2>
+          <p class="muted-sm">One-way MD5-verified sync into <code>sources/Genealogy</code> followed by automatic catalog reconciliation.</p>
+        </div>
+        <button class="btn btn-icon modal-close" data-close-modal="driveModal" aria-label="Close">✕</button>
+      </div>
+      <div id="driveLastSyncSummary" class="callout-box"></div>
+      <div class="sync-option-grid">
+        <div class="sync-option">
+          <div class="sync-option-head">
+            <strong>Preview Changes (Dry Run)</strong>
+            <span class="pill ok">Safest First Step</span>
+          </div>
+          <p>Checks Google Drive without modifying any local files so you can inspect added, moved, or deleted files first.</p>
+          <button class="btn btn-primary" data-drive-mode="dry_run" type="button">Run Preview</button>
+        </div>
+        <div class="sync-option">
+          <div class="sync-option-head">
+            <strong>Add &amp; Update Only</strong>
+            <span class="pill neutral">No Deletions</span>
+          </div>
+          <p>Pulls new and modified files from Drive, updates your catalog, and keeps every existing local file untouched.</p>
+          <button class="btn btn-subtle" data-drive-mode="copy" type="button">Pull New Files</button>
+        </div>
+        <div class="sync-option">
+          <div class="sync-option-head">
+            <strong>Full Mirror Sync</strong>
+            <span class="pill warn">Includes Moves &amp; Removals</span>
+          </div>
+          <p>Mirrors Drive into <code>sources/Genealogy</code>, preserves cached extractions for removed files, and rebuilds views.</p>
+          <button class="btn btn-subtle" data-drive-mode="sync" type="button">Run Full Sync</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Antigravity Prompt Modal -->
+  <div id="promptModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="promptModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="promptModalTitle">Ready-to-Paste Antigravity Prompt</h2>
+          <p id="promptModalSub" class="muted-sm">Paste this into Antigravity chat to run this AI-assisted workflow step.</p>
+        </div>
+        <button class="btn btn-icon modal-close" data-close-modal="promptModal" aria-label="Close">✕</button>
+      </div>
+      <div class="prompt-block">
+        <div class="prompt-label">Prompt for Antigravity</div>
+        <pre id="promptModalText" class="code-box"></pre>
+        <div class="modal-actions-row">
+          <button id="promptCopyMainBtn" class="btn btn-primary" type="button">Copy Prompt</button>
+        </div>
+      </div>
+      <div id="promptCliWrap" class="prompt-block hidden">
+        <div class="prompt-label">Underlying CLI Command (optional)</div>
+        <pre id="promptModalCli" class="code-box mono-sm"></pre>
+        <div class="modal-actions-row">
+          <button id="promptCopyCliBtn" class="btn btn-subtle btn-sm" type="button">Copy CLI Command</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Person Dossier Modal (In-Workflow Profile Inspector) -->
+  <div id="personModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="personModalTitle">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <div class="person-modal-head-left">
+          <div class="person-modal-nav-row">
+            <button id="personModalBackBtn" class="btn btn-xs btn-subtle hidden" type="button">← Back</button>
+            <span id="personModalIdPill" class="pill neutral"></span>
+            <span id="personModalBadges" class="person-modal-badges"></span>
+          </div>
+          <h2 id="personModalTitle">Person Profile</h2>
+          <p id="personModalSub" class="muted-sm"></p>
+        </div>
+        <div class="modal-head-actions">
+          <a id="personModalStoryLink" class="btn btn-sm btn-subtle hidden" href="/story/" target="_blank" rel="noopener">Open in Story ↗</a>
+          <button class="btn btn-icon modal-close" data-close-modal="personModal" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div id="personModalBody" class="person-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Reader Modal (Audit Report / Human Packets / Contradiction Notes / Transcripts) -->
+  <div id="readerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="readerModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="readerModalTitle">Document Viewer</h2>
+          <p id="readerModalSub" class="muted-sm"></p>
+        </div>
+        <div class="modal-head-actions">
+          <button id="readerCopyBtn" class="btn btn-sm btn-subtle" type="button">Copy Text</button>
+          <button class="btn btn-icon modal-close" data-close-modal="readerModal" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div id="readerModalBody" class="reader-body"></div>
+    </div>
+  </div>
+
+  <!-- Thumbnail Lightbox -->
+  <div id="lightboxModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Source preview">
+    <div class="lightbox-card">
+      <div class="modal-head">
+        <strong id="lightboxCaption" class="truncate">Source Preview</strong>
+        <button class="btn btn-icon modal-close" data-close-modal="lightboxModal" aria-label="Close">✕</button>
+      </div>
+      <img id="lightboxImg" src="" alt="Source document preview" />
+    </div>
+  </div>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+  <script src="markdown.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

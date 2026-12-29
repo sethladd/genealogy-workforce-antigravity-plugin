@@ -19,6 +19,9 @@ if SCRIPT_DIR not in sys.path:
 import source_registry  # noqa: E402
 import state_graph  # noqa: E402
 
+STORY_UI_DIR = os.path.join(SCRIPT_DIR, "story_ui")
+SHARED_UI_DIR = os.path.join(SCRIPT_DIR, "shared_ui")
+
 
 def compile_ssot_bundle(workspace: str) -> dict:
     """Compile canonical Split-SSoT into a single JSON-serializable object for Story Site & Workbench."""
@@ -59,6 +62,8 @@ def compile_ssot_bundle(workspace: str) -> dict:
                     "death_year": meta.get("death_year", ""),
                     "lineage_branch": meta.get("lineage_branch", ""),
                     "direct_ancestor": bool(meta.get("direct_ancestor", False)),
+                    "aliases": meta.get("aliases") if isinstance(meta.get("aliases"), list) else [],
+                    "gps_summary": meta.get("gps_summary") if isinstance(meta.get("gps_summary"), dict) else {},
                     "bio_markdown": body.strip(),
                 })
     for cl in claims:
@@ -73,8 +78,39 @@ def compile_ssot_bundle(workspace: str) -> dict:
                 "death_year": "",
                 "lineage_branch": cl.get("line", ""),
                 "direct_ancestor": "direct" in (cl.get("relationship_to_subject") or "").lower(),
+                "aliases": [],
+                "gps_summary": {},
                 "bio_markdown": "",
             })
+
+    # Family units (marriages & parent-child groupings)
+    fam_dir = os.path.join(ws, "03_knowledge", "families")
+    families: list[dict] = []
+    if os.path.isdir(fam_dir):
+        for fn in sorted(os.listdir(fam_dir)):
+            if fn.endswith(".md") and not fn.startswith("_"):
+                meta, _body = state_graph.parse_md_frontmatter(os.path.join(fam_dir, fn))
+                raw_children = meta.get("children") or []
+                norm_children = []
+                if isinstance(raw_children, list):
+                    for ch in raw_children:
+                        if isinstance(ch, dict) and ch.get("person_id"):
+                            norm_children.append({
+                                "person_id": str(ch["person_id"]),
+                                "name": str(ch.get("name") or ch["person_id"]),
+                            })
+                        elif isinstance(ch, str) and ch.strip():
+                            norm_children.append({"person_id": ch.strip(), "name": ch.strip()})
+                families.append({
+                    "id": str(meta.get("id") or fn[:-3]),
+                    "husband_id": str(meta.get("husband_id") or "") if meta.get("husband_id") not in (None, "null", "None") else "",
+                    "husband_name": str(meta.get("husband_name") or "") if meta.get("husband_name") not in (None, "null", "None") else "",
+                    "wife_id": str(meta.get("wife_id") or "") if meta.get("wife_id") not in (None, "null", "None") else "",
+                    "wife_name": str(meta.get("wife_name") or "") if meta.get("wife_name") not in (None, "null", "None") else "",
+                    "marriage_date": str(meta.get("marriage_date") or "") if meta.get("marriage_date") not in (None, "null", "None") else "",
+                    "marriage_place": str(meta.get("marriage_place") or "") if meta.get("marriage_place") not in (None, "null", "None") else "",
+                    "children": norm_children,
+                })
 
     # Contradictions
     contras_dir = os.path.join(ws, "04_audit", "contradictions")
@@ -182,6 +218,7 @@ def compile_ssot_bundle(workspace: str) -> dict:
     return {
         "goals": goals_text,
         "people": people,
+        "families": families,
         "claims": claims,
         "links": links,
         "dna_matches": dna_matches,
@@ -210,243 +247,6 @@ def compile_ssot_bundle(workspace: str) -> dict:
     }
 
 
-STORY_HTML = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Family History &amp; Verified Pedigree</title>
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <h1>Family History &amp; Pedigree</h1>
-      <p class="subtitle">Verified against primary records with full source traceability</p>
-    </div>
-    <div class="controls">
-      <label class="toggle">
-        <input type="checkbox" id="includeResearchToggle" checked />
-        <span>Include Agent-Researched Additions</span>
-      </label>
-      <input type="search" id="searchInput" placeholder="Search people, places, or claims..." />
-    </div>
-  </header>
-  <nav class="tabs">
-    <button class="tab active" data-tab="overview">Overview &amp; Pedigree</button>
-    <button class="tab" data-tab="people">People &amp; Stories</button>
-    <button class="tab" data-tab="timeline">Timeline</button>
-    <button class="tab" data-tab="arguments">Proof Arguments</button>
-  </nav>
-  <main id="app"></main>
-  <dialog id="citationDialog">
-    <div class="dialog-head">
-      <h3 id="citTitle">Source Citation</h3>
-      <button onclick="document.getElementById('citationDialog').close()">Close</button>
-    </div>
-    <div id="citBody"></div>
-  </dialog>
-  <script src="data.js"></script>
-  <script src="app.js"></script>
-</body>
-</html>
-"""
-
-STORY_CSS = """
-:root { --bg:#faf7f2; --card:#fff; --ink:#1f2937; --muted:#6b7280; --border:#e5dfd5; --accent:#0f766e; --strong:#059669; --mod:#0284c7; --weak:#d97706; --disp:#dc2626; }
-* { box-sizing:border-box; }
-body { margin:0; font-family: Georgia, "Times New Roman", serif; background:var(--bg); color:var(--ink); line-height:1.55; }
-.topbar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:1rem; padding:1.25rem 2rem; background:#1e293b; color:#f8fafc; }
-.topbar h1 { margin:0; font-size:1.5rem; }
-.subtitle { margin:0.2rem 0 0; font-size:0.9rem; color:#cbd5e1; font-family: system-ui, sans-serif; }
-.controls { display:flex; gap:1rem; align-items:center; font-family: system-ui, sans-serif; font-size:0.9rem; }
-.controls input[type="search"] { padding:0.45rem 0.75rem; border-radius:6px; border:1px solid #475569; min-width:230px; }
-.tabs { display:flex; gap:0.5rem; padding:0.75rem 2rem; background:#fff; border-bottom:1px solid var(--border); font-family: system-ui, sans-serif; }
-.tab { border:1px solid var(--border); background:#fff; padding:0.45rem 0.9rem; border-radius:6px; cursor:pointer; font-weight:600; }
-.tab.active { background:var(--accent); color:#fff; border-color:var(--accent); }
-main { max-width:1100px; margin:1.5rem auto; padding:0 1.25rem 3rem; }
-.grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(290px, 1fr)); gap:1rem; }
-.card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:1rem 1.15rem; box-shadow:0 1px 2px rgba(0,0,0,0.03); }
-.card.tier-STRONG { border-left:5px solid var(--strong); }
-.card.tier-MODERATE { border-left:5px solid var(--mod); }
-.card.tier-WEAK { border-left:5px dashed var(--weak); }
-.card.tier-DISPUTED { border-left:5px dashed var(--disp); }
-.badge { display:inline-block; font-family:system-ui, sans-serif; font-size:0.72rem; font-weight:700; padding:0.15rem 0.5rem; border-radius:999px; background:#f1f5f9; color:#334155; margin-right:0.35rem; }
-.badge.STRONG { background:#d1fae5; color:#065f46; }
-.badge.MODERATE { background:#e0f2fe; color:#075985; }
-.badge.WEAK { background:#fef3c7; color:#92400e; }
-.badge.DISPUTED { background:#fee2e2; color:#991b1b; }
-.badge.research { background:#ede9fe; color:#5b21b6; }
-.badge.missing { background:#fee2e2; color:#991b1b; }
-.badge.modified { background:#fef3c7; color:#92400e; }
-.cit-btn { font-family:system-ui, sans-serif; font-size:0.78rem; color:var(--accent); background:none; border:1px solid #cbd5e1; border-radius:4px; padding:0.1rem 0.45rem; cursor:pointer; margin:0.15rem 0.25rem 0.15rem 0; }
-.cit-btn.cit-warn { border-color:#d97706; color:#92400e; background:#fffbeb; }
-.cit-btn:hover { background:#f0fdfa; }
-.muted { color:var(--muted); font-family:system-ui, sans-serif; font-size:0.88rem; }
-dialog { max-width:680px; width:92%; border:1px solid var(--border); border-radius:10px; padding:1.25rem; }
-.dialog-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem; }
-blockquote { margin:0.5rem 0; padding:0.5rem 0.75rem; background:#f8fafc; border-left:3px solid var(--accent); font-style:italic; }
-img.thumb-preview { max-width:100%; border:1px solid var(--border); border-radius:6px; margin-top:0.5rem; }
-"""
-
-STORY_JS = """
-const DATA = window.FAMILY_STORY_DATA || {};
-let activeTab = "overview";
-let includeResearch = true;
-let query = "";
-
-function tierClass(tier) {
-  if (!tier) return "WEAK";
-  if (tier.startsWith("DISPUTED") || tier.startsWith("UNSUBSTANTIATED")) return "DISPUTED";
-  return tier;
-}
-
-function activeClaims() {
-  return (DATA.claims || []).filter(c => {
-    const evs = (c.evidence || []).filter(e => e.review_status !== "quarantined" && (includeResearch || e.origin !== "agent_research"));
-    if (evs.length === 0 && (c.evidence || []).length > 0 && !includeResearch) return false;
-    if (query) {
-      const blob = JSON.stringify(c).toLowerCase();
-      if (!blob.includes(query)) return false;
-    }
-    return true;
-  });
-}
-
-function visibleEvidence(claim) {
-  return (claim.evidence || []).filter(e => e.review_status !== "quarantined" && (includeResearch || e.origin !== "agent_research"));
-}
-
-function resolveSource(ev) {
-  const shortHash = ev && ev.sha256 ? String(ev.sha256).slice(0, 12) : "";
-  const reg = shortHash ? (DATA.source_by_hash || {})[shortHash] : null;
-  const path = (reg && reg.path) || (ev && ev.source_path) || "";
-  const archiveStatus = (ev && ev.archive_status) || (reg && reg.status) || "present";
-  return { path, shortHash, archiveStatus };
-}
-
-function resolveThumb(ev) {
-  const { path, shortHash } = resolveSource(ev);
-  if (shortHash && (DATA.thumb_by_hash || {})[shortHash]) {
-    return DATA.thumb_by_hash[shortHash];
-  }
-  const bySrc = DATA.thumb_by_source || {};
-  return bySrc[path] || (ev && bySrc[ev.source_path]) || null;
-}
-
-function archiveStatusBadge(status) {
-  if (status === "missing_from_sources") {
-    return `<span class="badge missing">Missing from sources/ (cached)</span>`;
-  }
-  if (status === "source_modified_reverify") {
-    return `<span class="badge modified">Source modified — re-verify</span>`;
-  }
-  return "";
-}
-
-function openCitation(claimId, evIdx) {
-  const cl = (DATA.claims || []).find(c => c.id === claimId);
-  if (!cl) return;
-  const ev = visibleEvidence(cl)[evIdx];
-  if (!ev) return;
-  document.getElementById("citTitle").textContent = `${cl.subject} — ${cl.claim_type}`;
-  const { path, shortHash, archiveStatus } = resolveSource(ev);
-  const thumb = resolveThumb(ev);
-  let html = `<p><span class="badge">${ev.source_class || "Source"}</span> <span class="badge">${ev.origin || "user_archive"}</span> <span class="badge">${ev.review_status || "approved"}</span>${archiveStatusBadge(archiveStatus)}</p>`;
-  html += `<p class="muted"><strong>Path:</strong> <code>${path}</code>${shortHash ? ` <span class="muted">(${shortHash})</span>` : ""}<br/><strong>Locator:</strong> ${ev.locator || "N/A"}</p>`;
-  if (ev.quote) html += `<blockquote>"${ev.quote}"</blockquote>`;
-  if (thumb) html += `<img class="thumb-preview" src="thumbs/${thumb}" alt="Source scan preview" />`;
-  document.getElementById("citBody").innerHTML = html;
-  document.getElementById("citationDialog").showModal();
-}
-
-function renderOverview(root) {
-  const claims = activeClaims();
-  const strong = claims.filter(c => c.tier === "STRONG").length;
-  const openConf = (DATA.contradictions || []).filter(x => x.status !== "resolved").length;
-  const ah = DATA.archive_health || {};
-  const delNote = ah.deleted_files_count ? ` · ${ah.deleted_files_count} tombstoned` : "";
-  let html = `<div class="grid">
-    <div class="card"><h3>People</h3><p style="font-size:1.8rem;margin:0">${(DATA.people || []).length}</p><p class="muted">Resolved individuals</p></div>
-    <div class="card"><h3>Audited Claims</h3><p style="font-size:1.8rem;margin:0">${claims.length}</p><p class="muted">${strong} STRONG (85-100 GPS)</p></div>
-    <div class="card"><h3>Open Conflicts</h3><p style="font-size:1.8rem;margin:0">${openConf}</p><p class="muted">Tracked transparently</p></div>
-    <div class="card"><h3>Archive Files</h3><p style="font-size:1.8rem;margin:0">${ah.total_real_files || 0}</p><p class="muted">100% accounted for${delNote}</p></div>
-  </div>`;
-  if (DATA.goals) html += `<div class="card" style="margin-top:1rem"><h3>Research Scope</h3><pre style="white-space:pre-wrap;font-family:inherit">${DATA.goals}</pre></div>`;
-  html += `<h2 style="margin-top:1.5rem">Pedigree Connections</h2><div class="grid">`;
-  for (const p of (DATA.people || [])) {
-    const pClaims = claims.filter(c => c.person_id === p.id);
-    const topScore = pClaims.length ? Math.max(...pClaims.map(c => c.score || 0)) : 0;
-    const tc = pClaims.length ? tierClass(pClaims[0].tier) : "WEAK";
-    html += `<div class="card tier-${tc}"><strong>${p.name}</strong> <span class="muted">(${p.birth_year || "?"}–${p.death_year || "?"})</span><br/><span class="muted">${p.lineage_branch || ""}</span><br/><span class="badge ${tc}">Max GPS: ${topScore}</span></div>`;
-  }
-  html += `</div>`;
-  root.innerHTML = html;
-}
-
-function renderPeople(root) {
-  const claims = activeClaims();
-  const people = (DATA.people || []).filter(p => !query || JSON.stringify(p).toLowerCase().includes(query) || claims.some(c => c.person_id === p.id));
-  let html = "";
-  for (const p of people) {
-    const pClaims = claims.filter(c => c.person_id === p.id);
-    html += `<div class="card" style="margin-bottom:1rem"><h3>${p.name} <span class="muted">(${p.birth_year || "?"}–${p.death_year || "?"})</span></h3>`;
-    if (p.bio_markdown) html += `<p>${p.bio_markdown.slice(0, 600)}</p>`;
-    for (const cl of pClaims) {
-      const tc = tierClass(cl.tier);
-      const evs = visibleEvidence(cl);
-      const hasRes = evs.some(e => e.origin === "agent_research");
-      const btns = evs.map((e, i) => {
-        const { path, archiveStatus } = resolveSource(e);
-        const label = path ? path.split('/').pop() : e.source_id;
-        const warnCls = archiveStatus !== "present" ? " cit-warn" : "";
-        const warnPrefix = archiveStatus === "missing_from_sources" ? "⚠ " : (archiveStatus === "source_modified_reverify" ? "↻ " : "");
-        return `<button class="cit-btn${warnCls}" onclick="openCitation('${cl.id}', ${i})">[${i+1}] ${warnPrefix}${label}</button>`;
-      }).join("");
-      html += `<div class="card tier-${tc}" style="margin-top:0.5rem"><span class="badge ${tc}">${cl.score}/100 ${cl.tier}</span>${hasRes ? '<span class="badge research">Includes Agent Research</span>' : ''}<strong>${cl.claim_type}:</strong> ${cl.assertion}<div>${btns}</div></div>`;
-    }
-    html += `</div>`;
-  }
-  root.innerHTML = html || `<p class="muted">No matching people or claims.</p>`;
-}
-
-function renderTimeline(root) {
-  const claims = activeClaims().slice().sort((a, b) => String(a.value || "9999").localeCompare(String(b.value || "9999")));
-  let html = `<div class="card"><h2>Chronological Timeline</h2>`;
-  for (const cl of claims) {
-    const tc = tierClass(cl.tier);
-    html += `<p><span class="badge ${tc}">${cl.value || "undated"}</span> <strong>${cl.subject}</strong> — ${cl.assertion} <span class="muted">(${cl.score}/100)</span></p>`;
-  }
-  html += `</div>`;
-  root.innerHTML = html;
-}
-
-function renderArguments(root) {
-  const pas = DATA.proof_arguments || [];
-  let html = pas.map(pa => `<div class="card" style="margin-bottom:1rem"><h3>${pa.title}</h3><pre style="white-space:pre-wrap;font-family:inherit">${pa.body}</pre></div>`).join("");
-  root.innerHTML = html || `<div class="card"><p class="muted">No formal BCG Proof Arguments authored yet.</p></div>`;
-}
-
-function render() {
-  const root = document.getElementById("app");
-  if (activeTab === "overview") renderOverview(root);
-  else if (activeTab === "people") renderPeople(root);
-  else if (activeTab === "timeline") renderTimeline(root);
-  else renderArguments(root);
-}
-
-document.querySelectorAll(".tab").forEach(btn => btn.addEventListener("click", () => {
-  document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
-  btn.classList.add("active");
-  activeTab = btn.dataset.tab;
-  render();
-}));
-document.getElementById("includeResearchToggle").addEventListener("change", e => { includeResearch = e.target.checked; render(); });
-document.getElementById("searchInput").addEventListener("input", e => { query = e.target.value.trim().toLowerCase(); render(); });
-render();
-"""
-
-
 def build_story_site(workspace: str, out_dir: str | None = None, quiet: bool = False) -> dict:
     ws = os.path.abspath(workspace)
     out = os.path.abspath(out_dir or os.path.join(ws, "06_published", "family_story"))
@@ -464,12 +264,15 @@ def build_story_site(workspace: str, out_dir: str | None = None, quiet: bool = F
             shutil.copy2(sp, os.path.join(thumbs_out, fname))
             copied_thumbs += 1
 
-    with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
-        f.write(STORY_HTML)
-    with open(os.path.join(out, "styles.css"), "w", encoding="utf-8") as f:
-        f.write(STORY_CSS)
-    with open(os.path.join(out, "app.js"), "w", encoding="utf-8") as f:
-        f.write(STORY_JS)
+    for fname in ("index.html", "styles.css", "app.js"):
+        src = os.path.join(STORY_UI_DIR, fname)
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"Missing story UI asset: {src}")
+        shutil.copy2(src, os.path.join(out, fname))
+    md_src = os.path.join(SHARED_UI_DIR, "markdown.js")
+    if os.path.isfile(md_src):
+        shutil.copy2(md_src, os.path.join(out, "markdown.js"))
+
     with open(os.path.join(out, "data.js"), "w", encoding="utf-8") as f:
         f.write("window.FAMILY_STORY_DATA = " + json.dumps(bundle, ensure_ascii=False) + ";\n")
 

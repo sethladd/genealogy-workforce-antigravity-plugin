@@ -32,8 +32,9 @@ CLI path: `GW=~/.gemini/config/plugins/genealogy-workforce/cli/gw.py`
    ```bash
    python3 "$GW" media-extract --workspace "<ws>" --include-text --workers 4
    ```
-   - When `GEMINI_API_KEY` is set, this extracts all uncached scans, visual trees, photo backs, and audio in parallel into `02_extractions/by_hash/<sha12>.md`.
-   - When `whisper` is on `PATH`, audio files are transcribed locally.
+   - When `gemini-api` is installed and authenticated (`gemini-api whoami`), audio files up to 2 GB / 8 hours are transcribed in parallel via two-stage `ffmpeg` (normalizing non-MP3/WAV formats like `.m4a` and splitting >14 min recordings into 14-min mono 16 kHz MP3 chunks) + `gemini-api transcribe` followed by `gemini-api analyze` to extract Evidence Explained metadata, atomic assertions, and FAN-club person lists.
+   - When `GEMINI_API_KEY` is set, this extracts all uncached scans, visual trees, photo backs, and short audio in parallel into `02_extractions/by_hash/<sha12>.md`.
+   - When `whisper` is on `PATH` (and `gemini-api` is unavailable), audio files are transcribed locally.
    - Any remaining visual/audio items are prepared with `<= 90 KB` thumbnails in `02_extractions/thumbs/` and queued in `01_catalog/media_subagent_queue.json` (`batches_of_3`).
 
 4. **Drain subagent queue (if `pending_count > 0`) & enrich text stubs:**

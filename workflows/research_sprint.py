@@ -52,7 +52,7 @@ if tickets:
         st = json.load(sf)
     dirty = st.get("dirty_people", [])
     await agent(
-        f"Workspace: {ws}\nIncremental dirty-set update for newly captured `research_sources/` items.\nDirty people: {dirty}\nNew uncached/dirty hashes: {st.get('dirty_hashes', [])}\nUpdate affected claims/contradictions/profiles while preserving `origin: agent_research`, `review_status: unreviewed`, and all `human_locked: true` records. Run `gw.py score-check` and `gw.py sync-state`.",
+        f"Workspace: {ws}\nIncremental dirty-set update for newly captured `research_sources/` items.\nDirty people: {dirty}\nNew uncached/dirty hashes: {st.get('dirty_hashes', [])}\nUpdate affected claims/contradictions/proof arguments/profiles while preserving `origin: agent_research`, `review_status: unreviewed`, and all `human_locked: true` records. Always create target files (`PA-###`, `X-###`, `C-####`) before referencing their IDs in prose. Run `gw.py score-check`, `gw.py sync-state`, and `gw.py verify`.",
         schema={"type": "string"},
         role="Incremental Re-Synthesizer",
         type_name="gw-synthesizer",

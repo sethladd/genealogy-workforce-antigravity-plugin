@@ -6,11 +6,15 @@ Keyed by source SHA-256 (`02_extractions/by_hash/<sha256_12>.md`) so each unique
 is extracted ONCE regardless of duplicates or incremental re-runs.
 
 Extraction modes (gracefully ordered):
-1. `GEMINI_API_KEY` set (unless `--no-gemini`): parallel REST API calls to Gemini
+1. `gemini-api` CLI (for audio, unless `--no-gemini`): two-stage `gemini-api files upload`
+   (when >13.5 MB or extensionless) + `gemini-api transcribe` (`--no-speakers` for >14 min)
+   followed by `gemini-api analyze` to extract Evidence Explained metadata, atomic assertions,
+   and mentioned persons from the verbatim transcript. Handles recordings up to 2 GB / 8 hours.
+2. `GEMINI_API_KEY` set (unless `--no-gemini`): parallel REST API calls to Gemini
    (`GW_GEMINI_MODEL`, default `gemini-helium`) using inline base64 payloads
    (or downscaled JPEG/PDF page renders via `thumbs.py` for oversized files).
-2. Local `whisper` CLI on PATH (for audio when Gemini API is absent).
-3. Fallback queue (`01_catalog/media_subagent_queue.json`) + <=90KB thumbnails in
+3. Local `whisper` CLI on PATH (for audio when Gemini CLI/API is absent).
+4. Fallback queue (`01_catalog/media_subagent_queue.json`) + <=90KB thumbnails in
    `02_extractions/thumbs/` for Antigravity multimodal subagents (`gw-extractor`).
 
 Zero external Python dependencies beyond Pillow + Poppler (all HTTP uses stdlib `urllib`).
@@ -277,6 +281,238 @@ def extract_via_gemini(workspace: str, rec: dict, thumbs_rel: list[str], api_key
     )
 
 
+def detect_gemini_cli() -> str:
+    """Return path to authenticated `gemini-api` CLI if available, else empty string."""
+    candidates = [
+        shutil.which("gemini-api") or "",
+        os.path.expanduser("~/.local/bin/gemini-api"),
+    ]
+    bin_path = next((c for c in candidates if c and os.path.isfile(c) and os.access(c, os.X_OK)), "")
+    if not bin_path:
+        return ""
+    try:
+        res = subprocess.run([bin_path, "whoami"], capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            return ""
+        out = res.stdout or ""
+        # Require at least one configured credential (not both unset)
+        has_key = "--api-key" in out and not re.search(r"--api-key\s+\[unset\s*\]", out)
+        has_tok = "--access-token" in out and not re.search(r"--access-token\s+\[unset\s*\]", out)
+        return bin_path if (has_key or has_tok) else ""
+    except Exception:
+        return ""
+
+
+def probe_audio_duration_sec(path: str) -> float | None:
+    """Best-effort audio duration probe using ffprobe or macOS afinfo."""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            res = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+                capture_output=True, text=True, timeout=15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return float(res.stdout.strip())
+        except Exception:
+            pass
+    afinfo = shutil.which("afinfo")
+    if afinfo:
+        try:
+            res = subprocess.run([afinfo, path], capture_output=True, text=True, timeout=15)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if "estimated duration" in line:
+                        return float(line.split(":", 1)[1].strip().split()[0])
+        except Exception:
+            pass
+    return None
+
+
+def parse_json_lenient(text: str) -> dict:
+    s = (text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        m = re.search(r"\{.*\}", s, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                return obj if isinstance(obj, dict) else {}
+            except Exception:
+                return {}
+        return {}
+
+
+def _fmt_mmss(total_sec: int) -> str:
+    m, s = divmod(max(0, total_sec), 60)
+    h, m = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def extract_via_gemini_cli_audio(workspace: str, rec: dict, gemini_cli: str) -> str:
+    """Two-stage audio extraction via `gemini-api transcribe` + `gemini-api analyze`.
+
+    Uses `ffmpeg` (when available) to normalize non-MP3/WAV containers (e.g. `.m4a` /
+    `audio/mp4`, which the Interactions API rejects by URI) and segment recordings >14 min
+    into 14-min mono 16 kHz 32 kbps MP3 chunks (~3.3 MB each) so every chunk stays well
+    within `gemini-3.5-transcribe`'s inline size, token limit, and 15-min speaker-label cap.
+    """
+    src_full = os.path.join(workspace, rec.get("workspace_path") or f"sources/{rec['rel_path']}")
+    if not os.path.isfile(src_full):
+        raise RuntimeError(f"Audio file not found: {src_full}")
+
+    size = os.path.getsize(src_full)
+    mime = guess_mime(src_full, rec.get("magic", ""))
+    dur = probe_audio_duration_sec(src_full)
+    ffmpeg_bin = shutil.which("ffmpeg") or ""
+    chunk_sec = 840  # 14 minutes (< 15 min speaker-diarization limit & < transcribe token limit)
+
+    needs_transcode_or_split = bool(
+        ffmpeg_bin
+        and (
+            mime not in ("audio/mpeg", "audio/wav")
+            or size > 13_500_000
+            or (dur is not None and dur > chunk_sec)
+            or not os.path.splitext(src_full)[1]
+        )
+    )
+
+    def transcribe_one_file(fpath: str, fmime: str, est_dur: float | None, out_path: str) -> str:
+        fsize = os.path.getsize(fpath)
+        need_up = (fsize > 13_500_000) or (not os.path.splitext(fpath)[1])
+        uploaded_uri = ""
+        try:
+            if need_up:
+                up_cmd = [gemini_cli, "files", "upload", fpath, "--wait", "--mime-type", fmime]
+                up_res = subprocess.run(up_cmd, capture_output=True, text=True, timeout=360)
+                if up_res.returncode != 0:
+                    raise RuntimeError(f"files upload failed: {(up_res.stderr or up_res.stdout).strip()[:300]}")
+                for line in reversed(up_res.stdout.splitlines()):
+                    line = line.strip()
+                    if line.startswith("files/"):
+                        uploaded_uri = line
+                        break
+                if not uploaded_uri:
+                    raise RuntimeError(f"files upload returned no files/<id>: {up_res.stdout.strip()[:200]}")
+                tr_in = uploaded_uri
+            else:
+                tr_in = fpath
+
+            use_no_speakers = (est_dur is not None and est_dur > 870) or (est_dur is None and fsize > 15_000_000)
+
+            def run_tr(no_speakers: bool) -> subprocess.CompletedProcess:
+                cmd = [gemini_cli, "transcribe", "-i", tr_in, "--format", "md", "--out", out_path]
+                if no_speakers:
+                    cmd.append("--no-speakers")
+                return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+
+            tr_res = run_tr(use_no_speakers)
+            if tr_res.returncode != 0 and not use_no_speakers:
+                tr_res = run_tr(True)
+            if tr_res.returncode != 0 or not os.path.isfile(out_path):
+                raise RuntimeError(f"transcribe failed: {(tr_res.stderr or tr_res.stdout).strip()[:300]}")
+            with open(out_path, "r", encoding="utf-8", errors="replace") as tf:
+                return tf.read().strip()
+        finally:
+            if uploaded_uri:
+                try:
+                    subprocess.run([gemini_cli, "files", "delete", uploaded_uri], capture_output=True, text=True, timeout=30)
+                except Exception:
+                    pass
+
+    with tempfile.TemporaryDirectory() as td:
+        chunk_files: list[tuple[str, str, float | None, int]] = []
+        if needs_transcode_or_split:
+            seg_pattern = os.path.join(td, "chunk_%03d.mp3")
+            ff_cmd = [
+                ffmpeg_bin, "-v", "error", "-y", "-i", src_full,
+                "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+                "-f", "segment", "-segment_time", str(chunk_sec), "-reset_timestamps", "1",
+                seg_pattern,
+            ]
+            ff_res = subprocess.run(ff_cmd, capture_output=True, text=True, timeout=300)
+            if ff_res.returncode != 0:
+                raise RuntimeError(f"ffmpeg transcode failed: {(ff_res.stderr or ff_res.stdout).strip()[:300]}")
+            segs = sorted(
+                os.path.join(td, fn) for fn in os.listdir(td)
+                if fn.startswith("chunk_") and fn.endswith(".mp3")
+            )
+            if not segs:
+                raise RuntimeError("ffmpeg produced no audio segments")
+            for idx, sp in enumerate(segs):
+                c_dur = probe_audio_duration_sec(sp)
+                chunk_files.append((sp, "audio/mpeg", c_dur, idx * chunk_sec))
+        else:
+            chunk_files.append((src_full, mime, dur, 0))
+
+        transcript_parts: list[str] = []
+        multi = len(chunk_files) > 1
+        for idx, (cpath, cmime, cdur, offset_sec) in enumerate(chunk_files, 1):
+            c_out = os.path.join(td, f"transcript_{idx:03d}.md")
+            part_txt = transcribe_one_file(cpath, cmime, cdur, c_out)
+            if multi:
+                end_sec = offset_sec + int(cdur or chunk_sec)
+                transcript_parts.append(
+                    f"### Segment {idx} ({_fmt_mmss(offset_sec)}–{_fmt_mmss(end_sec)})\n\n{part_txt}"
+                )
+            else:
+                transcript_parts.append(part_txt)
+
+        transcript = "\n\n".join(p for p in transcript_parts if p).strip()
+        out_md = os.path.join(td, "transcript_combined.md")
+        with open(out_md, "w", encoding="utf-8") as cf:
+            cf.write(transcript)
+
+        # Stage 2: Extract structured Evidence Explained metadata, assertions & FAN-club persons
+        parsed: dict = {}
+        if transcript:
+            struct_prompt = (
+                "You are a forensic genealogy archivist. Analyze this audio transcript and return ONLY strict JSON "
+                "(no markdown prose outside JSON) with keys: "
+                '{"citation": str, "source_layer": "original|derivative|authored|indeterminate", '
+                '"info_layer": "primary|secondary|primary_mixed|indeterminate", "informant": str, "creation_date": str, '
+                '"atomic_assertions": [str], "mentioned_persons": [str]}. '
+                "Format each atomic_assertion as '[claim_type | info_layer | direct|indirect] \"short quote\" (locator: MM:SS)'. "
+                "Format each mentioned_person as 'Full Name (role: speaker / subject / relative / associate)'. "
+                "Never invent facts not present in the transcript. "
+                f"Source path context (verify against transcript): {rec['rel_path']}"
+            )
+            an_cmd = [gemini_cli, "analyze", "-i", out_md, struct_prompt]
+            try:
+                an_res = subprocess.run(an_cmd, capture_output=True, text=True, timeout=240)
+                if an_res.returncode == 0 and an_res.stdout.strip():
+                    parsed = parse_json_lenient(an_res.stdout)
+            except Exception:
+                parsed = {}
+
+    assertions = [
+        f"- {a}" if not str(a).startswith("- ") else str(a)
+        for a in (parsed.get("atomic_assertions") or [])
+    ] or None
+    persons = [
+        f"- {p}" if not str(p).startswith("- ") else str(p)
+        for p in (parsed.get("mentioned_persons") or [])
+    ] or None
+
+    return render_extraction_md(
+        rec=rec,
+        extraction_method="gemini_api_cli:transcribe",
+        verbatim_text=transcript,
+        atomic_assertions=assertions,
+        mentioned_persons=persons,
+        citation=parsed.get("citation") or "",
+        source_layer=parsed.get("source_layer") or "original",
+        info_layer=parsed.get("info_layer") or "primary_mixed",
+        informant=parsed.get("informant") or "Audio speaker(s) (verify from transcript)",
+        creation_date=parsed.get("creation_date") or "",
+    )
+
+
 def extract_via_whisper(workspace: str, rec: dict, whisper_bin: str) -> str:
     src_full = os.path.join(workspace, rec.get("workspace_path") or f"sources/{rec['rel_path']}")
     with tempfile.TemporaryDirectory() as td:
@@ -324,6 +560,7 @@ def main():
     os.makedirs(thumbs_dir, exist_ok=True)
 
     api_key = "" if args.no_gemini else os.environ.get("GEMINI_API_KEY", "").strip()
+    gemini_cli = "" if args.no_gemini else detect_gemini_cli()
     model = os.environ.get("GW_GEMINI_MODEL", "gemini-helium").strip()
     whisper_bin = shutil.which("whisper") or ""
 
@@ -365,6 +602,7 @@ def main():
             thumbs_by_hash[rec["sha256"]] = build_thumbs_for_record(ws, rec, thumbs_dir)
 
     gemini_done = 0
+    gemini_cli_audio_done = 0
     whisper_done = 0
     subagent_queue: list[dict] = []
     errors: list[dict] = []
@@ -373,6 +611,11 @@ def main():
         short = rec["sha256"][:12]
         cache_path = os.path.join(by_hash_dir, f"{short}.md")
         tlist = thumbs_by_hash.get(rec["sha256"], [])
+        if rec.get("status") == "audio" and gemini_cli:
+            md = extract_via_gemini_cli_audio(ws, rec, gemini_cli)
+            with open(cache_path, "w", encoding="utf-8") as cf:
+                cf.write(md)
+            return ("gemini_cli_audio", rec["id"], "")
         if api_key:
             md = extract_via_gemini(ws, rec, tlist, api_key, model)
             with open(cache_path, "w", encoding="utf-8") as cf:
@@ -385,7 +628,8 @@ def main():
             return ("whisper", rec["id"], "")
         return ("queue", rec["id"], "")
 
-    if api_key and media_targets:
+    use_pool = bool(media_targets and (api_key or (gemini_cli and any(r.get("status") == "audio" for r in media_targets))))
+    if use_pool:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
             futs = {pool.submit(process_one, rec): rec for rec in media_targets}
             for fut in concurrent.futures.as_completed(futs):
@@ -394,6 +638,20 @@ def main():
                     kind, _, _ = fut.result()
                     if kind == "gemini":
                         gemini_done += 1
+                    elif kind == "gemini_cli_audio":
+                        gemini_cli_audio_done += 1
+                    elif kind == "whisper":
+                        whisper_done += 1
+                    elif kind == "queue":
+                        subagent_queue.append({
+                            "id": rec["id"],
+                            "sha256": rec["sha256"],
+                            "cache_target": f"02_extractions/by_hash/{rec['sha256'][:12]}.md",
+                            "source_path": rec.get("workspace_path") or f"sources/{rec['rel_path']}",
+                            "status": rec.get("status"),
+                            "flags": rec.get("flags", []),
+                            "thumbs": thumbs_by_hash.get(rec["sha256"], []),
+                        })
                 except Exception as e:
                     errors.append({"id": rec["id"], "rel_path": rec["rel_path"], "error": str(e)[:200]})
                     subagent_queue.append({
@@ -445,7 +703,8 @@ def main():
 
     print(
         f"MEDIA EXTRACT COMPLETE: cached_skip={cached_skip}, text_cached={text_cached}, "
-        f"gemini_done={gemini_done}, whisper_done={whisper_done}, subagent_queued={len(subagent_queue)}, errors={len(errors)}"
+        f"gemini_done={gemini_done}, gemini_cli_audio_done={gemini_cli_audio_done}, "
+        f"whisper_done={whisper_done}, subagent_queued={len(subagent_queue)}, errors={len(errors)}"
     )
 
 

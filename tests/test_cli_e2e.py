@@ -376,6 +376,85 @@ def main():
         assert fast_summary["stat_cache_hits"] >= 4
         assert all(v == 0 for v in fast_summary["counts"].values())
 
+        # 10. Referential Integrity, Dangling IDs (PA-009 scenario), Merged FKs & sync-state Auto-Sync
+        p1_path = os.path.join(ws, "03_knowledge", "people", "P-0001.md")
+        p1_orig = open(p1_path, "r", encoding="utf-8").read()
+        # 10a. Citing a nonexistent proof argument PA-009 must fail gw verify!
+        with open(p1_path, "w", encoding="utf-8") as pf:
+            pf.write(p1_orig + "\nFormal Proof Argument drafted in `PA-009`.\n")
+        v_dangling = run_gw("verify", "--workspace", ws, check=False)
+        assert v_dangling.returncode == 1, f"Expected verify failure on dangling PA-009, got:\n{v_dangling.stdout}"
+        assert "DANGLING PA REFERENCE 'PA-009'" in v_dangling.stdout
+
+        # 10b. Creating PA-009 with a nonexistent related_claims ID must also fail!
+        pa9_path = os.path.join(ws, "04_audit", "proof_arguments", "PA-009_john_doe_death.md")
+        with open(pa9_path, "w", encoding="utf-8") as paf:
+            paf.write(
+                '---\nid: "PA-009"\ntitle: "Death of John Doe"\nperson_id: "P-0001"\n'
+                'line: "Paternal Core"\nstatus: "resolved"\n'
+                'related_claims: ["C-9999"]\nrelated_contradictions: ["X-001"]\n---\n'
+                '# PA-009 — Death of John Doe\n'
+            )
+        v_bad_pa = run_gw("verify", "--workspace", ws, check=False)
+        assert v_bad_pa.returncode == 1
+        assert "MISSING CLAIM REF on ProofArgument PA-009" in v_bad_pa.stdout
+
+        # 10c. Fix PA-009, run sync-state -> creates PA _index.md, auto-syncs gps_summary & Vital table, verify passes!
+        with open(pa9_path, "w", encoding="utf-8") as paf:
+            paf.write(
+                '---\nid: "PA-009"\ntitle: "Death of John Doe"\nperson_id: "P-0001"\n'
+                'line: "Paternal Core"\nstatus: "resolved"\n'
+                'related_claims: ["C-0001"]\nrelated_contradictions: ["X-001"]\n---\n'
+                '# PA-009 — Death of John Doe\n'
+            )
+        sync_res_10 = json.loads(run_gw("sync-state", "--workspace", ws).stdout)
+        assert sync_res_10["dashboards"]["proof_arguments"] == 1
+        pa_idx = os.path.join(ws, "04_audit", "proof_arguments", "_index.md")
+        assert os.path.isfile(pa_idx) and "PA-009" in open(pa_idx, encoding="utf-8").read()
+        p1_synced = open(p1_path, "r", encoding="utf-8").read()
+        assert '"claim_count": 1' in p1_synced and "`C-0001`" in p1_synced
+        run_gw("verify", "--workspace", ws)
+
+        # 10d. Idempotent sync-state does not bump claims.jsonl mtime when nothing changed
+        claims_p = os.path.join(ws, "03_knowledge", "ledger", "claims.jsonl")
+        mtime_before = os.path.getmtime(claims_p)
+        run_gw("sync-state", "--workspace", ws)
+        assert os.path.getmtime(claims_p) == mtime_before, "Idempotent sync-state unexpectedly rewrote claims.jsonl"
+
+        # 10e. Broken relative Markdown link fails verify
+        with open(p1_path, "w", encoding="utf-8") as pf:
+            pf.write(p1_synced + "\nSee [Ghost](./P-9999.md).\n")
+        v_bad_link = run_gw("verify", "--workspace", ws, check=False)
+        assert v_bad_link.returncode == 1
+        assert "BROKEN RELATIVE MARKDOWN LINKS" in v_bad_link.stdout
+        with open(p1_path, "w", encoding="utf-8") as pf:
+            pf.write(p1_synced)
+
+        # 10f. Human-locked merge retires P-0002 cleanly: historical prose & resolved merge link pass,
+        #      but an active non-merge foreign key pointing to retired P-0002 fails!
+        run_gw(
+            "decision",
+            "--workspace",
+            ws,
+            "--json",
+            json.dumps({"action": "resolve_merge", "pair": ["P-0001", "P-0002"], "decision": "merge", "canonical_id": "P-0001"}),
+        )
+        os.unlink(os.path.join(ws, "03_knowledge", "people", "P-0002.md"))
+        # Stale 03_knowledge/_index.md still linking to deleted P-0002.md is caught before sync-state
+        v_stale_idx = run_gw("verify", "--workspace", ws, check=False)
+        assert v_stale_idx.returncode == 1 and "03_knowledge/_index.md -> ./people/P-0002.md" in v_stale_idx.stdout
+        run_gw("sync-state", "--workspace", ws)
+        with open(p1_path, "a", encoding="utf-8") as pf:
+            pf.write("\n- **Merged Duplicate:** `P-0002` merged into `P-0001`.\n")
+        run_gw("verify", "--workspace", ws)
+
+        links_p = os.path.join(ws, "03_knowledge", "ledger", "links.jsonl")
+        with open(links_p, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps({"id": "L-0002", "from_id": "P-0001", "to_id": "P-0002", "rel_type": "sibling_of", "confidence": "STRONG"}) + "\n")
+        v_merged_fk = run_gw("verify", "--workspace", ws, check=False)
+        assert v_merged_fk.returncode == 1
+        assert "ACTIVE REF TO MERGED PERSON on Link L-0002.to_id: P-0002" in v_merged_fk.stdout
+
     print("ALL E2E TESTS PASSED!")
 
 

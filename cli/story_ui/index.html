@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Family History &amp; Interactive Family Tree</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 21V9" />
+            <path d="M12 13L7 9" />
+            <path d="M12 11L17 7" />
+            <circle cx="12" cy="6" r="2.5" />
+            <circle cx="6" cy="8" r="2" />
+            <circle cx="18" cy="6" r="2" />
+            <path d="M6 21h12" />
+          </svg>
+        </div>
+        <div>
+          <h1 id="siteTitle">Family History &amp; Verified Pedigree</h1>
+          <p class="subtitle">Interactive family tree &amp; primary-source genealogy archive</p>
+        </div>
+      </div>
+
+      <div class="controls">
+        <a id="workbenchBackLink" class="btn btn-subtle hidden" href="/">
+          <span>← Workflow Workbench</span>
+        </a>
+        <label class="toggle-chip">
+          <input type="checkbox" id="includeResearchToggle" checked />
+          <span>Include Agent Research</span>
+        </label>
+        <div class="search-wrap">
+          <input type="search" id="searchInput" placeholder="Search people, places, or claims…" autocomplete="off" />
+          <div id="searchDropdown" class="search-dropdown hidden"></div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="nav-strip" aria-label="Family Story sections">
+      <div class="nav-inner">
+        <button class="nav-tab active" data-tab="tree" type="button">Family Tree</button>
+        <button class="nav-tab" data-tab="overview" type="button">Overview</button>
+        <button class="nav-tab" data-tab="people" type="button">People &amp; Stories</button>
+        <button class="nav-tab" data-tab="timeline" type="button">Timeline</button>
+        <button class="nav-tab" data-tab="arguments" type="button">Proof Arguments</button>
+      </div>
+    </nav>
+  </header>
+
+  <main id="app" class="page-main"></main>
+
+  <dialog id="citationDialog" class="citation-dialog">
+    <div class="dialog-head">
+      <h3 id="citTitle">Source Citation</h3>
+      <button type="button" class="btn btn-icon" id="citCloseBtn" aria-label="Close">✕</button>
+    </div>
+    <div id="citBody"></div>
+  </dialog>
+
+  <script src="data.js"></script>
+  <script src="markdown.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

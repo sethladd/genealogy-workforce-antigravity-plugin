@@ -40,7 +40,7 @@ log(sync_out)
 
 phase("Phase 3-4: Global Synthesis, DNA Correlation & GPS Audit")
 syn_res = await agent(
-    f"Workspace: {ws}\nRead `{plugin_dir}/skills/gw-synthesize-audit/SKILL.md` and `{plugin_dir}/references/gps-and-dna-rubric.md`. Synthesize ALL cached extractions in `{ws}/02_extractions/by_hash/`, `human_input/testimony.md`, and `human_input/goals.md` into `03_knowledge/` and `04_audit/`. Run `python3 \"{gw}\" score-check --workspace \"{ws}\"` and `python3 \"{gw}\" sync-state --workspace \"{ws}\"`.",
+    f"Workspace: {ws}\nRead `{plugin_dir}/skills/gw-synthesize-audit/SKILL.md` and `{plugin_dir}/references/gps-and-dna-rubric.md`. Synthesize ALL cached extractions in `{ws}/02_extractions/by_hash/`, `human_input/testimony.md`, and `human_input/goals.md` into `03_knowledge/` and `04_audit/` (always creating target `PA-###`/`X-###`/`C-####`/`P-####` records before referencing them in prose). Run `python3 \"{gw}\" score-check --workspace \"{ws}\"`, `python3 \"{gw}\" sync-state --workspace \"{ws}\"`, and `python3 \"{gw}\" verify --workspace \"{ws}\"`.",
     schema={"type": "object", "properties": {"people": {"type": "integer"}, "claims": {"type": "integer"}, "contradictions": {"type": "integer"}}},
     role="Global Synthesizer & Auditor",
     type_name="gw-synthesizer",

@@ -36,5 +36,5 @@ Read `~/.gemini/config/plugins/genealogy-workforce/references/gps-and-dna-rubric
 4. **Dual-Source Contradiction Adjudication & Proof Arguments:**
    - For every conflict backed by `>= 2` real assertions in `sources/` or `research_sources/`, write `04_audit/contradictions/X-###_<slug>.md`.
    - Visually verify any contradiction citing a pedigree PDF, PPTX slide, or scan via `gw.py thumb`.
-   - Draft BCG Proof Arguments in `04_audit/proof_arguments/PA-###_<slug>.md` for resolved conflicts and indirect-evidence links.
-   - Populate `04_audit/research_queue.json` (Tiers 1-4) and run `gw.py sync-state --workspace "<ws>"`.
+   - Draft BCG Proof Arguments in `04_audit/proof_arguments/PA-###_<slug>.md` **before** citing their `PA-###` IDs in person pages, contradictions, or `claims.jsonl`.
+   - Populate `04_audit/research_queue.json` (Tiers 1-4), run `gw.py sync-state --workspace "<ws>"` (syncs `gps_summary`, person claim tables, and `_index.md` dashboards including `proof_arguments/_index.md`), and run `gw.py verify --workspace "<ws>"` to catch any missing or dangling cross-references before exiting Phase 3-4.

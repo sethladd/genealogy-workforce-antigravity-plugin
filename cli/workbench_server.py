@@ -1,18 +1,30 @@
 #!/usr/bin/env python3
 """
-Localhost Researcher Workbench App & Server (`gw workbench`).
+Localhost Workflow Command Center & Researcher Workbench Server (`gw workbench`).
 
-Builds the interactive Researcher Workbench SPA in `06_published/workbench/` and serves
-it on `127.0.0.1:<port>` with live endpoints that write human decisions atomically to
-`human_input/decisions.jsonl` and replay them onto canonical state.
+Builds the interactive Workflow & Researcher Workbench SPA in `06_published/workbench/`
+and serves it on `127.0.0.1:<port>` with live endpoints that:
+- Surface the 6-stage Genealogy Workforce workflow state & prioritized next actions
+- Write human decisions atomically to `human_input/decisions.jsonl` and replay state
+- Run safe local CLI operations (verify, sync-state, sync-sources, media-extract, rebuild,
+  and optional Google Drive sync via workspace `scripts/pull_drive.sh`)
+- Serve the static Family Story site (`/story/`), Audit Report (`/api/report`),
+  GEDCOM 7.0 download (`/gedcom`), and source thumbnails (`/thumb/`).
 """
+from __future__ import annotations
+
 import argparse
 import datetime
 import functools
 import http.server
 import json
+import mimetypes
 import os
+import re
+import shutil
+import subprocess
 import sys
+import threading
 import urllib.parse
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,234 +32,51 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import build_story_site  # noqa: E402
+import export_gedcom  # noqa: E402
 import state_graph  # noqa: E402
+import workflow_status  # noqa: E402
 
-WORKBENCH_HTML = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Genealogy Researcher Workbench</title>
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <header class="topbar">
-    <div>
-      <h1>Genealogy Researcher Workbench</h1>
-      <p class="sub">Adjudicate contradictions, review agent discoveries, merge entities &amp; manage research</p>
-    </div>
-    <div class="actions">
-      <button id="rebuildBtn" class="btn primary">Rebuild Story Site &amp; Sync</button>
-      <span id="statusBanner" class="pill">Ready</span>
-    </div>
-  </header>
-  <nav class="tabs">
-    <button class="tab active" data-tab="contradictions">Contradictions</button>
-    <button class="tab" data-tab="inbox">Research Inbox</button>
-    <button class="tab" data-tab="merges">Merge Queue</button>
-    <button class="tab" data-tab="weak">Weak Claims &amp; DNA</button>
-    <button class="tab" data-tab="health">Research Log &amp; Health</button>
-  </nav>
-  <main id="workbenchRoot"></main>
-  <script src="app.js"></script>
-</body>
-</html>
-"""
+UI_SRC_DIR = os.path.join(SCRIPT_DIR, "workbench_ui")
+SHARED_UI_DIR = os.path.join(SCRIPT_DIR, "shared_ui")
+GW_CLI = os.path.join(SCRIPT_DIR, "gw.py")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ACTION_LOCK = threading.Lock()
 
-WORKBENCH_CSS = """
-:root { --bg:#0f172a; --panel:#1e293b; --card:#ffffff; --ink:#0f172a; --muted:#64748b; --border:#cbd5e1; --accent:#2563eb; --ok:#059669; --warn:#d97706; --bad:#dc2626; }
-* { box-sizing:border-box; }
-body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#f1f5f9; color:var(--ink); }
-.topbar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:1rem; padding:1rem 1.5rem; background:var(--bg); color:#f8fafc; }
-.topbar h1 { margin:0; font-size:1.3rem; }
-.sub { margin:0.2rem 0 0; font-size:0.85rem; color:#94a3b8; }
-.actions { display:flex; align-items:center; gap:0.75rem; }
-.tabs { display:flex; flex-wrap:wrap; gap:0.5rem; padding:0.75rem 1.5rem; background:#fff; border-bottom:1px solid var(--border); }
-.tab { padding:0.45rem 0.9rem; border:1px solid var(--border); border-radius:6px; background:#fff; cursor:pointer; font-weight:600; }
-.tab.active { background:var(--accent); color:#fff; border-color:var(--accent); }
-main { max-width:1200px; margin:1.25rem auto; padding:0 1rem 3rem; }
-.card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:1rem 1.2rem; margin-bottom:1rem; }
-.split { display:grid; grid-template-columns:1fr 1fr; gap:1rem; margin:0.75rem 0; }
-.side { background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:0.75rem; }
-.btn { padding:0.4rem 0.8rem; border-radius:6px; border:1px solid var(--border); background:#fff; cursor:pointer; font-weight:600; font-size:0.85rem; margin-right:0.4rem; }
-.btn.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
-.btn.ok { background:var(--ok); color:#fff; border-color:var(--ok); }
-.btn.bad { background:var(--bad); color:#fff; border-color:var(--bad); }
-.pill { display:inline-block; padding:0.2rem 0.6rem; border-radius:999px; font-size:0.75rem; font-weight:700; background:#e2e8f0; color:#1e293b; }
-.pill.CRITICAL, .pill.quarantined { background:#fee2e2; color:#991b1b; }
-.pill.HIGH, .pill.unreviewed { background:#fef3c7; color:#92400e; }
-.pill.resolved, .pill.accepted { background:#d1fae5; color:#065f46; }
-table { width:100%; border-collapse:collapse; font-size:0.88rem; }
-th, td { text-align:left; padding:0.5rem; border-bottom:1px solid #e2e8f0; }
-img.thumb { max-width:260px; max-height:220px; border:1px solid var(--border); border-radius:4px; margin-top:0.4rem; display:block; }
-"""
 
-WORKBENCH_JS = """
-let STATE = {};
-let ACTIVE_TAB = "contradictions";
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text or "")
 
-function setStatus(msg) {
-  document.getElementById("statusBanner").textContent = msg;
-}
 
-async function fetchState() {
-  const res = await fetch("/api/state");
-  STATE = await res.json();
-  render();
-}
-
-async function postDecision(payload) {
-  setStatus("Saving decision...");
-  const res = await fetch("/api/decision", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) { setStatus("Error: " + (data.error || "failed")); return; }
-  STATE = data.state;
-  setStatus("Decision saved & synced");
-  render();
-}
-
-async function requestResearch(ticketId) {
-  setStatus("Queueing research...");
-  const res = await fetch("/api/research-request", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ticket_id: ticketId }),
-  });
-  const data = await res.json();
-  setStatus("Queued: " + (data.prompt || ticketId));
-}
-
-function resolveWorkbenchSource(sc) {
-  const shortHash = sc && sc.sha256 ? String(sc.sha256).slice(0, 12) : "";
-  const reg = shortHash ? (STATE.source_by_hash || {})[shortHash] : null;
-  const path = (reg && reg.path) || (sc && sc.source_path) || "";
-  const archiveStatus = (sc && sc.archive_status) || (reg && reg.status) || "present";
-  const thumb = (shortHash && (STATE.thumb_by_hash || {})[shortHash])
-    || (STATE.thumb_by_source || {})[path]
-    || (sc && (STATE.thumb_by_source || {})[sc.source_path])
-    || null;
-  return { path, shortHash, archiveStatus, thumb };
-}
-
-function renderContradictions(root) {
-  const items = STATE.contradictions || [];
-  if (!items.length) { root.innerHTML = `<div class="card">No contradictions logged.</div>`; return; }
-  root.innerHTML = items.map(x => {
-    const sides = (x.sides || []).map((s, idx) => {
-      const srcs = (s.sources || []).map(sc => {
-        const { path, archiveStatus, thumb: th } = resolveWorkbenchSource(sc);
-        const stPill = archiveStatus === "missing_from_sources"
-          ? ` <span class="pill CRITICAL">missing from sources/</span>`
-          : (archiveStatus === "source_modified_reverify" ? ` <span class="pill HIGH">source modified — re-verify</span>` : "");
-        return `<div style="margin-top:0.35rem"><code>${path}</code> (${sc.locator || ""})${stPill}<br/><em>"${sc.quote || ""}"</em>${th ? `<img class="thumb" src="/thumb/${th}" />` : ""}</div>`;
-      }).join("");
-      return `<div class="side"><strong>Side ${idx+1}: ${s.value || ""}</strong>${srcs}</div>`;
-    }).join("");
-    const valA = x.sides?.[0]?.value || "";
-    const valB = x.sides?.[1]?.value || "";
-    return `<div class="card">
-      <div><span class="pill ${x.severity}">${x.severity}</span> <span class="pill ${x.status}">${x.status}</span> <strong>${x.id}: ${x.subject}</strong> (${x.attribute})</div>
-      <div class="split">${sides}</div>
-      <div>
-        <button class="btn ok" onclick='postDecision(${JSON.stringify({action:"adjudicate_contradiction",target_id:x.id,accepted_value:valA,rationale:"Accepted Side 1 in Workbench",lock:true})})'>Accept Side 1</button>
-        <button class="btn ok" onclick='postDecision(${JSON.stringify({action:"adjudicate_contradiction",target_id:x.id,accepted_value:valB,rationale:"Accepted Side 2 in Workbench",lock:true})})'>Accept Side 2</button>
-        <button class="btn primary" onclick='requestResearch(${JSON.stringify(x.id)})'>Trigger Targeted Research</button>
-      </div>
-    </div>`;
-  }).join("");
-}
-
-function renderInbox(root) {
-  const items = STATE.research_sources || [];
-  if (!items.length) { root.innerHTML = `<div class="card">No agent-discovered research sources yet.</div>`; return; }
-  root.innerHTML = items.map(r => `<div class="card">
-    <span class="pill ${r.review_status}">${r.review_status}</span> <strong>${r.id}</strong> — <code>${r.workspace_path}</code>
-    <div style="margin-top:0.5rem">
-      <button class="btn ok" onclick='postDecision(${JSON.stringify({action:"review_research_source",target_id:r.id,status:"accepted"})})'>Accept</button>
-      <button class="btn bad" onclick='postDecision(${JSON.stringify({action:"review_research_source",target_id:r.id,status:"quarantined"})})'>Quarantine</button>
-    </div>
-  </div>`).join("");
-}
-
-function renderMerges(root) {
-  const merges = (STATE.links || []).filter(l => l.rel_type === "possible_same_as");
-  if (!merges.length) { root.innerHTML = `<div class="card">No borderline entity merges pending.</div>`; return; }
-  root.innerHTML = merges.map(l => `<div class="card">
-    <strong>${l.from_id}</strong> &harr; <strong>${l.to_id}</strong> <span class="pill">${l.resolution || "pending"}</span>
-    <p>${l.notes || ""}</p>
-    <button class="btn ok" onclick='postDecision(${JSON.stringify({action:"resolve_merge",pair:[l.from_id,l.to_id],decision:"merge",canonical_id:l.from_id})})'>Merge</button>
-    <button class="btn bad" onclick='postDecision(${JSON.stringify({action:"resolve_merge",pair:[l.from_id,l.to_id],decision:"distinct"})})'>Keep Distinct</button>
-  </div>`).join("");
-}
-
-function renderWeak(root) {
-  const weak = (STATE.claims || []).filter(c => (c.score || 0) < 65);
-  const dna = STATE.dna_matches || [];
-  let html = `<div class="card"><h3>Weak Claims &amp; Brick Walls (&lt; 65 GPS)</h3><table><tr><th>ID</th><th>Score</th><th>Tier</th><th>Subject</th><th>Weaknesses</th><th>Action</th></tr>`;
-  html += weak.map(c => `<tr><td>${c.id}</td><td>${c.score}</td><td>${c.tier}</td><td>${c.subject}</td><td>${c.weaknesses || ""}</td><td><button class="btn primary" onclick='requestResearch(${JSON.stringify(c.id)})'>Research</button></td></tr>`).join("");
-  html += `</table></div>`;
-  html += `<div class="card"><h3>BCG DNA Matches (${dna.length})</h3><table><tr><th>ID</th><th>Match</th><th>Shared cM</th><th>Predicted</th><th>Plausibility</th><th>Triangulated</th></tr>`;
-  html += dna.map(d => `<tr><td>${d.id}</td><td>${d.match_name}</td><td>${d.shared_cm}</td><td>${d.predicted_relationship}</td><td>${d.plausibility || ""}</td><td>${d.triangulated_group || "No"}</td></tr>`).join("");
-  html += `</table></div>`;
-  root.innerHTML = html;
-}
-
-function renderHealth(root) {
-  const ah = STATE.archive_health || {};
-  const pii = ah.pii_warning_files || [];
-  const log = STATE.search_log || [];
-  let html = `<div class="card"><h3>Archive Health</h3><p>Total real files: <strong>${ah.total_real_files || 0}</strong> | Unique: <strong>${ah.unique_files || 0}</strong> | Exact duplicates: <strong>${ah.exact_duplicates || 0}</strong> | Agent research: <strong>${ah.agent_research_files || 0}</strong></p>`;
-  if (ah.deleted_files_count) {
-    html += `<p style="color:#92400e"><strong>Tombstoned / Missing Sources:</strong> ${ah.deleted_files_count} (${ah.cited_missing_sources_count || 0} cited in claims/contradictions — cached extractions &amp; thumbnails preserved)</p>`;
-  }
-  if (pii.length) html += `<p style="color:#991b1b"><strong>PII Warnings (${pii.length}):</strong> ${pii.map(p => p.path).join(", ")}</p>`;
-  html += `</div><div class="card"><h3>Anti-Duplication Search Log (${log.length})</h3><table><tr><th>Time</th><th>Ticket</th><th>Person</th><th>Repository</th><th>Query</th><th>Result</th></tr>`;
-  html += log.map(r => `<tr><td>${r.ts}</td><td>${r.ticket_id}</td><td>${r.person_id}</td><td>${r.repository}</td><td>${r.query}</td><td>${r.result}</td></tr>`).join("");
-  html += `</table></div>`;
-  root.innerHTML = html;
-}
-
-function render() {
-  const root = document.getElementById("workbenchRoot");
-  if (ACTIVE_TAB === "contradictions") renderContradictions(root);
-  else if (ACTIVE_TAB === "inbox") renderInbox(root);
-  else if (ACTIVE_TAB === "merges") renderMerges(root);
-  else if (ACTIVE_TAB === "weak") renderWeak(root);
-  else renderHealth(root);
-}
-
-document.querySelectorAll(".tab").forEach(btn => btn.addEventListener("click", () => {
-  document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
-  btn.classList.add("active");
-  ACTIVE_TAB = btn.dataset.tab;
-  render();
-}));
-document.getElementById("rebuildBtn").addEventListener("click", async () => {
-  setStatus("Rebuilding...");
-  const res = await fetch("/api/rebuild", { method: "POST" });
-  const data = await res.json();
-  STATE = data.state;
-  setStatus("Story site rebuilt");
-  render();
-});
-fetchState();
-"""
+def compile_workbench_state(workspace: str, include_verify: bool = True) -> dict:
+    """Compile SSOT bundle enriched with provenance metadata, queued requests, and workflow status."""
+    ws = os.path.abspath(workspace)
+    bundle = build_story_site.compile_ssot_bundle(ws)
+    people_by_id = {p.get("id", ""): p for p in bundle.get("people", []) if p.get("id")}
+    bundle["research_sources"] = workflow_status.enrich_research_sources(
+        ws, bundle.get("research_sources", []), people_by_id
+    )
+    bundle["research_requests"] = state_graph.read_jsonl(
+        os.path.join(ws, "04_audit", "research_requests.jsonl")
+    )
+    bundle["workflow"] = workflow_status.compute_workflow_status(
+        ws, bundle, include_verify=include_verify
+    )
+    return bundle
 
 
 def build_workbench_assets(workspace: str, out_dir: str | None = None) -> str:
     ws = os.path.abspath(workspace)
     out = os.path.abspath(out_dir or os.path.join(ws, "06_published", "workbench"))
     os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
-        f.write(WORKBENCH_HTML)
-    with open(os.path.join(out, "styles.css"), "w", encoding="utf-8") as f:
-        f.write(WORKBENCH_CSS)
-    with open(os.path.join(out, "app.js"), "w", encoding="utf-8") as f:
-        f.write(WORKBENCH_JS)
+    for fname in ("index.html", "styles.css", "app.js"):
+        src = os.path.join(UI_SRC_DIR, fname)
+        dst = os.path.join(out, fname)
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"Missing workbench UI asset: {src}")
+        shutil.copy2(src, dst)
+    md_src = os.path.join(SHARED_UI_DIR, "markdown.js")
+    if os.path.isfile(md_src):
+        shutil.copy2(md_src, os.path.join(out, "markdown.js"))
     return out
 
 
@@ -263,6 +92,7 @@ class WorkbenchHandler(http.server.SimpleHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -270,15 +100,128 @@ class WorkbenchHandler(http.server.SimpleHTTPRequestHandler):
     def read_json_body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length > 0 else b"{}"
+        if not raw.strip():
+            return {}
         return json.loads(raw.decode("utf-8"))
+
+    def _serve_safe_file(self, root_dir: str, rel_subpath: str, download_name: str | None = None):
+        root_abs = os.path.abspath(root_dir)
+        rel_clean = urllib.parse.unquote(rel_subpath).lstrip("/")
+        if not rel_clean:
+            rel_clean = "index.html"
+        target = os.path.abspath(os.path.join(root_abs, rel_clean))
+        if target != root_abs and not target.startswith(root_abs + os.sep):
+            self.send_error(403, "Forbidden")
+            return
+        if os.path.isdir(target):
+            target = os.path.join(target, "index.html")
+        if not os.path.isfile(target):
+            self.send_error(404, "Not found")
+            return
+        ctype, _ = mimetypes.guess_type(target)
+        if not ctype:
+            ctype = "application/octet-stream"
+        with open(target, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        if download_name:
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/state":
-            self.send_json(200, build_story_site.compile_ssot_bundle(self.workspace))
+        path = parsed.path
+
+        if path == "/api/state":
+            self.send_json(200, compile_workbench_state(self.workspace))
             return
-        if parsed.path.startswith("/thumb/"):
-            fname = os.path.basename(urllib.parse.unquote(parsed.path[len("/thumb/"):]))
+
+        if path == "/api/report":
+            rep_path = os.path.join(self.workspace, "06_published", "AUDIT_REPORT.md")
+            if not os.path.isfile(rep_path):
+                self.send_json(200, {"exists": False, "markdown": "", "updated_at": None})
+                return
+            with open(rep_path, "r", encoding="utf-8", errors="replace") as rf:
+                txt = rf.read()
+            self.send_json(200, {
+                "exists": True,
+                "markdown": txt,
+                "updated_at": workflow_status._iso_mtime(rep_path),
+            })
+            return
+
+        if path.startswith("/api/extraction/"):
+            short_hash = urllib.parse.unquote(path[len("/api/extraction/"):]).strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{12}", short_hash):
+                self.send_json(400, {"exists": False, "error": "Invalid source hash"})
+                return
+            ext_dir = os.path.abspath(os.path.join(self.workspace, "02_extractions", "by_hash"))
+            target = os.path.abspath(os.path.join(ext_dir, f"{short_hash}.md"))
+            if not target.startswith(ext_dir + os.sep) or not os.path.isfile(target):
+                self.send_json(200, {"exists": False, "short_hash": short_hash, "markdown": ""})
+                return
+            with open(target, "r", encoding="utf-8", errors="replace") as ef:
+                raw = ef.read()
+            meta, body = state_graph.parse_md_frontmatter(target)
+            # Extract nested evidence_explained fields cleanly without exposing internal pipeline tokens
+            citation = ""
+            source_layer = ""
+            info_layer = ""
+            informant = ""
+            creation_date = ""
+            if raw.startswith("---\n"):
+                end_idx = raw.find("\n---\n", 4)
+                if end_idx != -1:
+                    fm_block = raw[4:end_idx]
+                    for ln in fm_block.splitlines():
+                        s = ln.strip()
+                        if s.startswith("citation:"):
+                            citation = s.split(":", 1)[1].strip().strip('"').strip("'")
+                        elif s.startswith("source_layer:"):
+                            source_layer = s.split(":", 1)[1].strip().strip('"').strip("'")
+                        elif s.startswith("info_layer:"):
+                            info_layer = s.split(":", 1)[1].strip().strip('"').strip("'")
+                        elif s.startswith("informant:"):
+                            informant = s.split(":", 1)[1].strip().strip('"').strip("'")
+                        elif s.startswith("creation_date:"):
+                            creation_date = s.split(":", 1)[1].strip().strip('"').strip("'")
+            thumb_cand = f"{short_hash}_p1.jpg"
+            thumb_path = os.path.join(self.workspace, "02_extractions", "thumbs", thumb_cand)
+            self.send_json(200, {
+                "exists": True,
+                "short_hash": short_hash,
+                "source_path": meta.get("source_path", ""),
+                "citation": citation,
+                "source_layer": source_layer,
+                "info_layer": info_layer,
+                "informant": informant,
+                "creation_date": creation_date,
+                "thumb": thumb_cand if os.path.isfile(thumb_path) else None,
+                "markdown": body.strip(),
+            })
+            return
+
+        if path == "/gedcom":
+            ged_dir = os.path.join(self.workspace, "06_published")
+            self._serve_safe_file(ged_dir, "family_tree.ged", download_name="family_tree.ged")
+            return
+
+        if path == "/story":
+            self.send_response(301)
+            self.send_header("Location", "/story/")
+            self.end_headers()
+            return
+
+        if path.startswith("/story/"):
+            story_dir = os.path.join(self.workspace, "06_published", "family_story")
+            self._serve_safe_file(story_dir, path[len("/story/"):])
+            return
+
+        if path.startswith("/thumb/"):
+            fname = os.path.basename(urllib.parse.unquote(path[len("/thumb/"):]))
             thumbs_dir = os.path.abspath(os.path.join(self.workspace, "02_extractions", "thumbs"))
             target = os.path.abspath(os.path.join(thumbs_dir, fname))
             if not target.startswith(thumbs_dir + os.sep) or not os.path.isfile(target):
@@ -292,22 +235,29 @@ class WorkbenchHandler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+
         super().do_GET()
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
         try:
-            if parsed.path == "/api/decision":
+            if path == "/api/decision":
                 payload = self.read_json_body()
                 if "action" not in payload:
                     self.send_json(400, {"error": "Missing 'action' field"})
                     return
-                row = state_graph.append_decision(self.workspace, payload)
-                sync = state_graph.sync_state(self.workspace)
-                self.send_json(200, {"recorded": row, "sync": sync, "state": build_story_site.compile_ssot_bundle(self.workspace)})
+                with ACTION_LOCK:
+                    row = state_graph.append_decision(self.workspace, payload)
+                    sync = state_graph.sync_state(self.workspace)
+                self.send_json(200, {
+                    "recorded": row,
+                    "sync": sync,
+                    "state": compile_workbench_state(self.workspace),
+                })
                 return
 
-            if parsed.path == "/api/research-request":
+            if path == "/api/research-request":
                 payload = self.read_json_body()
                 ticket = payload.get("ticket_id", "")
                 req_path = os.path.join(self.workspace, "04_audit", "research_requests.jsonl")
@@ -317,20 +267,152 @@ class WorkbenchHandler(http.server.SimpleHTTPRequestHandler):
                     "ticket_id": ticket,
                     "notes": payload.get("notes", ""),
                 }
-                with open(req_path, "a", encoding="utf-8") as rf:
-                    rf.write(json.dumps(entry) + "\n")
-                self.send_json(200, {"queued": entry, "prompt": f"Run gw-research-sprint on ticket {ticket}"})
+                with ACTION_LOCK:
+                    with open(req_path, "a", encoding="utf-8") as rf:
+                        rf.write(json.dumps(entry) + "\n")
+                self.send_json(200, {
+                    "queued": entry,
+                    "prompt": f"Run gw-research-sprint on ticket {ticket} in workspace {self.workspace}",
+                    "state": compile_workbench_state(self.workspace),
+                })
                 return
 
-            if parsed.path == "/api/rebuild":
-                sync = state_graph.sync_state(self.workspace)
-                story = build_story_site.build_story_site(self.workspace)
-                self.send_json(200, {"sync": sync, "story": story, "state": build_story_site.compile_ssot_bundle(self.workspace)})
+            if path == "/api/sync-state":
+                with ACTION_LOCK:
+                    sync = state_graph.sync_state(self.workspace)
+                self.send_json(200, {
+                    "ok": True,
+                    "sync": sync,
+                    "output": json.dumps(sync, indent=2),
+                    "state": compile_workbench_state(self.workspace),
+                })
+                return
+
+            if path == "/api/verify":
+                with ACTION_LOCK:
+                    vres = workflow_status.run_verify_structured(self.workspace)
+                self.send_json(200, {
+                    "ok": vres["passed"],
+                    "verify": vres,
+                    "output": vres["raw_output"],
+                    "state": compile_workbench_state(self.workspace, include_verify=True),
+                })
+                return
+
+            if path == "/api/rebuild":
+                with ACTION_LOCK:
+                    sync = state_graph.sync_state(self.workspace)
+                    story = build_story_site.build_story_site(self.workspace)
+                    ged_out = export_gedcom.export_gedcom(self.workspace)
+                self.send_json(200, {
+                    "ok": True,
+                    "sync": sync,
+                    "story": story,
+                    "gedcom": ged_out,
+                    "output": (
+                        f"State synced ({sync.get('decisions_applied', 0)} decisions replayed).\n"
+                        f"Family Story site rebuilt ({story.get('people', 0)} people, {story.get('claims', 0)} claims).\n"
+                        f"GEDCOM 7.0 exported to 06_published/family_tree.ged."
+                    ),
+                    "state": compile_workbench_state(self.workspace),
+                })
+                return
+
+            if path == "/api/sync-sources":
+                payload = self.read_json_body()
+                dry_run = bool(payload.get("dry_run", True))
+                fast = bool(payload.get("fast", False))
+                rebuild = bool(payload.get("rebuild", not dry_run))
+                cmd = [sys.executable, GW_CLI, "sync-sources", "--workspace", self.workspace]
+                if dry_run:
+                    cmd.append("--dry-run")
+                if fast:
+                    cmd.append("--fast")
+                if rebuild and not dry_run:
+                    cmd.append("--rebuild")
+                with ACTION_LOCK:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                combined = strip_ansi((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                self.send_json(200, {
+                    "ok": proc.returncode == 0,
+                    "dry_run": dry_run,
+                    "returncode": proc.returncode,
+                    "output": combined,
+                    "state": compile_workbench_state(self.workspace),
+                })
+                return
+
+            if path == "/api/media-extract":
+                payload = self.read_json_body()
+                use_gemini = bool(payload.get("use_gemini", False))
+                cmd = [
+                    sys.executable,
+                    GW_CLI,
+                    "media-extract",
+                    "--workspace",
+                    self.workspace,
+                    "--include-text",
+                ]
+                if not use_gemini:
+                    cmd.append("--no-gemini")
+                with ACTION_LOCK:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                    state_graph.sync_state(self.workspace)
+                combined = strip_ansi((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                self.send_json(200, {
+                    "ok": proc.returncode == 0,
+                    "returncode": proc.returncode,
+                    "output": combined,
+                    "state": compile_workbench_state(self.workspace),
+                })
+                return
+
+            if path == "/api/pull-drive":
+                script_path = os.path.abspath(os.path.join(self.workspace, "scripts", "pull_drive.sh"))
+                if not os.path.isfile(script_path):
+                    self.send_json(404, {
+                        "ok": False,
+                        "error": "No scripts/pull_drive.sh found in this workspace.",
+                    })
+                    return
+                payload = self.read_json_body()
+                dry_run = bool(payload.get("dry_run", True))
+                copy_only = bool(payload.get("copy_only", False))
+                fast = bool(payload.get("fast", False))
+                cmd = ["bash", script_path]
+                if dry_run:
+                    cmd.append("--dry-run")
+                if copy_only:
+                    cmd.append("--copy")
+                if fast:
+                    cmd.append("--fast")
+                env = dict(os.environ)
+                env["NO_COLOR"] = "1"
+                with ACTION_LOCK:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=self.workspace,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=900,
+                    )
+                combined = strip_ansi((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                self.send_json(200, {
+                    "ok": proc.returncode == 0,
+                    "dry_run": dry_run,
+                    "copy_only": copy_only,
+                    "returncode": proc.returncode,
+                    "output": combined,
+                    "state": compile_workbench_state(self.workspace),
+                })
                 return
 
             self.send_json(404, {"error": "Unknown endpoint"})
+        except subprocess.TimeoutExpired:
+            self.send_json(504, {"ok": False, "error": "Operation timed out. Run it from your terminal for very large syncs."})
         except Exception as e:
-            self.send_json(500, {"error": str(e)})
+            self.send_json(500, {"ok": False, "error": str(e)})
 
 
 def create_server(workspace: str, host: str = "127.0.0.1", port: int = 8765) -> http.server.ThreadingHTTPServer:
@@ -341,7 +423,7 @@ def create_server(workspace: str, host: str = "127.0.0.1", port: int = 8765) -> 
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build and serve localhost Researcher Workbench.")
+    parser = argparse.ArgumentParser(description="Build and serve localhost Genealogy Workflow & Researcher Workbench.")
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
