@@ -304,17 +304,23 @@ class WorkbenchHandler(http.server.SimpleHTTPRequestHandler):
                     sync = state_graph.sync_state(self.workspace)
                     story = build_story_site.build_story_site(self.workspace)
                     ged_out = export_gedcom.export_gedcom(self.workspace)
+                fresh_state = compile_workbench_state(self.workspace)
+                report_note = (
+                    "\nNote: 06_published/AUDIT_REPORT.md is an AI-authored narrative report and still needs a refresh via Antigravity (gw-publish-verify)."
+                    if fresh_state.get("workflow", {}).get("counts", {}).get("report_stale")
+                    else ""
+                )
                 self.send_json(200, {
                     "ok": True,
                     "sync": sync,
                     "story": story,
                     "gedcom": ged_out,
                     "output": (
-                        f"State synced ({sync.get('decisions_applied', 0)} decisions replayed).\n"
+                        f"State synced ({sync.get('replay', {}).get('decisions_applied', 0)} decisions replayed).\n"
                         f"Family Story site rebuilt ({story.get('people', 0)} people, {story.get('claims', 0)} claims).\n"
-                        f"GEDCOM 7.0 exported to 06_published/family_tree.ged."
+                        f"GEDCOM 7.0 exported to 06_published/family_tree.ged.{report_note}"
                     ),
-                    "state": compile_workbench_state(self.workspace),
+                    "state": fresh_state,
                 })
                 return
 
@@ -362,6 +368,56 @@ class WorkbenchHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json(200, {
                     "ok": proc.returncode == 0,
                     "returncode": proc.returncode,
+                    "output": combined,
+                    "state": compile_workbench_state(self.workspace),
+                })
+                return
+
+            if path == "/api/deploy-story":
+                deploy_script = os.path.abspath(
+                    os.path.join(self.workspace, "scripts", "build_family_story_site.py")
+                )
+                firebase_json = os.path.abspath(os.path.join(self.workspace, "firebase.json"))
+                firebaserc = os.path.abspath(os.path.join(self.workspace, ".firebaserc"))
+
+                project_id = ""
+                if os.path.isfile(firebaserc):
+                    try:
+                        with open(firebaserc, "r", encoding="utf-8") as f:
+                            project_id = str((json.load(f).get("projects") or {}).get("default") or "").strip()
+                    except Exception:
+                        pass
+                deploy_url = f"https://{project_id}.web.app" if project_id else ""
+
+                if os.path.isfile(deploy_script):
+                    cmd = [sys.executable, deploy_script, "--deploy"]
+                elif os.path.isfile(firebase_json):
+                    cmd = ["firebase", "deploy", "--only", "hosting", "--non-interactive"]
+                    if project_id:
+                        cmd.extend(["--project", project_id])
+                else:
+                    self.send_json(404, {
+                        "ok": False,
+                        "error": "No scripts/build_family_story_site.py or firebase.json found in this workspace.",
+                    })
+                    return
+
+                env = dict(os.environ)
+                env["NO_COLOR"] = "1"
+                with ACTION_LOCK:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=self.workspace,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=600,
+                    )
+                combined = strip_ansi((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                self.send_json(200, {
+                    "ok": proc.returncode == 0,
+                    "returncode": proc.returncode,
+                    "deploy_url": deploy_url,
                     "output": combined,
                     "state": compile_workbench_state(self.workspace),
                 })

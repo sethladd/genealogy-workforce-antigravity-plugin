@@ -160,12 +160,17 @@
     }
   }
 
-  async function runLiveApi(endpoint, payload, title) {
+  async function runLiveApi(endpoint, payload, title, triggerBtn = null) {
     if (BUSY) {
       showToast("Another operation is currently running. Please wait.", "default");
       return null;
     }
     BUSY = true;
+    const origLabel = triggerBtn ? triggerBtn.innerHTML : null;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px"></span> Running…`;
+    }
     showConsole(title, "Starting operation… please wait.", "working");
     try {
       const res = await fetch(endpoint, {
@@ -190,6 +195,10 @@
       return null;
     } finally {
       BUSY = false;
+      if (triggerBtn && triggerBtn.isConnected && origLabel !== null) {
+        triggerBtn.disabled = false;
+        triggerBtn.innerHTML = origLabel;
+      }
     }
   }
 
@@ -941,7 +950,8 @@
             if (act.action_type === "tab") {
               primaryBtn = `<button type="button" class="btn btn-primary btn-sm" data-goto-tab="${esc(act.tab_target)}" data-preset='${esc(JSON.stringify(act.filter_preset || {}))}'>${esc(act.button_label)}</button>`;
             } else if (act.action_type === "api") {
-              primaryBtn = `<button type="button" class="btn btn-primary btn-sm" data-run-api="${esc(act.endpoint)}" data-payload='${esc(JSON.stringify(act.payload || {}))}' data-title="${esc(act.title)}">${esc(act.button_label)}</button>`;
+              const confirmAttr = act.confirm ? ` data-confirm="${esc(act.confirm)}"` : "";
+              primaryBtn = `<button type="button" class="btn btn-primary btn-sm" data-run-api="${esc(act.endpoint)}" data-payload='${esc(JSON.stringify(act.payload || {}))}' data-title="${esc(act.title)}"${confirmAttr}>${esc(act.button_label)}</button>`;
             } else if (act.action_type === "prompt") {
               primaryBtn = `<button type="button" class="btn btn-primary btn-sm" data-open-prompt="${esc(act.id)}">${esc(act.button_label)}</button>`;
             }
@@ -1011,8 +1021,8 @@
         </div>
         <div class="kpi-tile" data-goto-tab="health">
           <div class="kpi-label">Release Gate</div>
-          <div class="kpi-value" style="color:${v.passed ? "var(--ok)" : "var(--bad)"}">${v.passed ? "Passing" : `${(v.errors || []).length} Errors`}</div>
-          <div class="kpi-sub">${caps.has_story_site ? "Family Story & GEDCOM live" : "Not published yet"}</div>
+          <div class="kpi-value" style="color:${!v.passed ? "var(--bad)" : c.stale_cli_published_outputs > 0 ? "var(--warn)" : "var(--ok)"}">${!v.passed ? `${(v.errors || []).length} Errors` : c.stale_cli_published_outputs > 0 ? "Needs Rebuild" : "Passing"}</div>
+          <div class="kpi-sub">${!caps.has_story_site ? "Not published yet" : c.stale_cli_published_outputs > 0 ? `${c.stale_cli_published_outputs} local output(s) out of date` : c.report_stale ? "Story & GEDCOM live · Audit Report stale" : "Family Story, Report & GEDCOM live"}</div>
         </div>
       </section>
 
@@ -1036,11 +1046,15 @@
               </div>
               <h3>${esc(selectedStage.title)}</h3>
               <p class="stage-detail-summary">${esc(selectedStage.summary)}</p>
-              <ul class="detail-list">
-                ${(selectedStage.details || []).map((d) => `<li>${esc(d)}</li>`).join("")}
-              </ul>
+              ${
+                selectedStage.substeps && selectedStage.substeps.length
+                  ? renderSubstepsHtml(selectedStage.substeps)
+                  : `<ul class="detail-list">
+                      ${(selectedStage.details || []).map((d) => `<li>${esc(d)}</li>`).join("")}
+                    </ul>`
+              }
             </div>
-            <div class="stage-detail-actions">${stageActionButtons}</div>
+            ${selectedStage.substeps && selectedStage.substeps.length ? "" : `<div class="stage-detail-actions">${stageActionButtons}</div>`}
           </div>
         `
             : ""
@@ -1090,6 +1104,53 @@
     if (qr) qr.addEventListener("click", openAuditReport);
   }
 
+  function renderSubstepActionHtml(act) {
+    if (!act) return "";
+    const cls = act.style === "primary" ? "btn-primary" : "btn-subtle";
+    if (act.type === "api") {
+      const confirmAttr = act.confirm ? ` data-confirm="${esc(act.confirm)}"` : "";
+      return `<button type="button" class="btn ${cls} btn-sm" data-run-api="${esc(act.endpoint)}" data-payload='${esc(JSON.stringify(act.payload || {}))}' data-title="${esc(act.title || act.label)}"${confirmAttr}>${esc(act.label)}</button>`;
+    }
+    if (act.type === "wf_prompt") {
+      return `<button type="button" class="btn ${cls} btn-sm" data-copy-wf-prompt="${esc(act.prompt_key)}">${esc(act.label)}</button>`;
+    }
+    if (act.type === "open_report") {
+      return `<button type="button" class="btn btn-subtle btn-sm" data-open-report="1">${esc(act.label)}</button>`;
+    }
+    if (act.type === "link") {
+      return `<a class="btn btn-subtle btn-sm" href="${esc(act.href)}" target="_blank" rel="noopener">${esc(act.label)}</a>`;
+    }
+    return "";
+  }
+
+  function renderSubstepsHtml(substeps) {
+    const rows = (substeps || [])
+      .map((st) => {
+        const icon = st.status === "complete" ? "✓" : String(st.step);
+        return `
+          <li class="substep-row status-${esc(st.status)}">
+            <div class="substep-main">
+              <span class="substep-num">${icon}</span>
+              <div style="min-width:0">
+                <div class="substep-title-row">
+                  <span class="substep-title">${esc(st.title)}</span>
+                  <span class="runner-pill ${esc(st.runner)}">${esc(st.runner_label)}</span>
+                  <span class="pill ${esc(st.status)}">${esc(st.status_label)}</span>
+                </div>
+                <p class="substep-note">${esc(st.note)}</p>
+              </div>
+            </div>
+            <div class="substep-actions">
+              ${renderSubstepActionHtml(st.secondary_action)}
+              ${renderSubstepActionHtml(st.primary_action)}
+            </div>
+          </li>
+        `;
+      })
+      .join("");
+    return `<ol class="substeps-list">${rows}</ol>`;
+  }
+
   function buildStageActionsHtml(stage, wf) {
     if (!stage) return "";
     const caps = wf.capabilities || {};
@@ -1108,7 +1169,8 @@
     }
     if (stage.id === "synthesize") {
       return `
-        <button type="button" class="btn btn-primary btn-sm" data-run-api="/api/sync-state" data-title="Sync State & Dashboards">Sync State Now</button>
+        <button type="button" class="btn btn-primary btn-sm" data-copy-wf-prompt="synthesize">Copy Synthesis Prompt</button>
+        <button type="button" class="btn btn-subtle btn-sm" data-run-api="/api/sync-state" data-title="Sync State & Dashboards">Sync State Now</button>
         <button type="button" class="btn btn-subtle btn-sm" data-goto-tab="research">Inspect Claims &amp; DNA</button>
       `;
     }
@@ -1125,10 +1187,14 @@
         <button type="button" class="btn btn-subtle btn-sm" data-goto-tab="research">Open Research Queue</button>
       `;
     }
+    const cliStale = (wf.counts.stale_cli_published_outputs || 0) > 0;
+    const repStale = Boolean(wf.counts.report_stale);
     return `
-      ${caps.has_story_site ? `<a class="btn btn-primary btn-sm" href="/story/" target="_blank" rel="noopener">Open Family Story ↗</a>` : ""}
+      ${cliStale ? `<button type="button" class="btn btn-primary btn-sm" data-run-api="/api/rebuild" data-title="Rebuild Story & GEDCOM">Rebuild Story &amp; GEDCOM</button>` : ""}
+      ${caps.has_story_site ? `<a class="btn ${cliStale ? "btn-subtle" : "btn-primary"} btn-sm" href="/story/" target="_blank" rel="noopener">Open Family Story ↗</a>` : ""}
+      ${repStale ? `<button type="button" class="btn btn-subtle btn-sm" data-copy-wf-prompt="refresh_report">Copy Audit Report Refresh Prompt</button>` : ""}
       <button type="button" class="btn btn-subtle btn-sm" data-run-api="/api/verify" data-title="Mechanical Verification Gate">Run Verify Gate</button>
-      <button type="button" class="btn btn-subtle btn-sm" data-run-api="/api/rebuild" data-title="Rebuild Story & GEDCOM">Rebuild All</button>
+      ${cliStale ? "" : `<button type="button" class="btn btn-subtle btn-sm" data-run-api="/api/rebuild" data-title="Rebuild Story & GEDCOM">Rebuild Story &amp; GEDCOM</button>`}
     `;
   }
 
@@ -2155,12 +2221,14 @@
         <div class="card">
           <div class="card-head">
             <strong>Family Story Website</strong>
-            <span class="pill ${caps.has_story_site ? "ok" : "neutral"}">${caps.has_story_site ? "Live" : "Not Built"}</span>
+            <span class="pill ${!caps.has_story_site ? "neutral" : c.deploy_stale ? "warn" : "ok"}">${!caps.has_story_site ? "Not Built" : c.deploy_stale ? "Needs Redeploy" : "Live"}</span>
           </div>
           <p class="muted-sm">Interactive family tree, stories, timeline, and Proof Arguments.</p>
-          <p class="muted-sm">Updated: ${esc(formatTimestamp(ts.story_updated_at))}</p>
-          <div style="margin-top:0.85rem">
-            ${caps.has_story_site ? `<a class="btn btn-primary btn-sm" href="/story/" target="_blank" rel="noopener">Open Family Story ↗</a>` : `<button type="button" class="btn btn-primary btn-sm" data-run-api="/api/rebuild" data-title="Build Family Story">Build Now</button>`}
+          <p class="muted-sm">Built: ${esc(formatTimestamp(ts.story_updated_at))}${caps.has_story_deploy ? ` · Deployed: ${esc(formatTimestamp(ts.last_deployed_at))}` : ""}</p>
+          <div style="margin-top:0.85rem;display:flex;gap:0.45rem;flex-wrap:wrap">
+            ${caps.has_story_site ? `<a class="btn btn-subtle btn-sm" href="/story/" target="_blank" rel="noopener">Local Preview ↗</a>` : `<button type="button" class="btn btn-primary btn-sm" data-run-api="/api/rebuild" data-title="Build Family Story">Build Now</button>`}
+            ${caps.deploy_url ? `<a class="btn btn-subtle btn-sm" href="${esc(caps.deploy_url)}" target="_blank" rel="noopener">Live Site ↗</a>` : ""}
+            ${caps.has_story_deploy ? `<button type="button" class="btn btn-primary btn-sm" data-run-api="/api/deploy-story" data-title="Redeploy Family Story" data-confirm="Build the sanitized public bundle, run verify, and deploy Family Story live to ${esc(caps.deploy_url || "Firebase Hosting")}?">Redeploy</button>` : ""}
           </div>
         </div>
 
@@ -2403,11 +2471,14 @@
 
     const apiBtn = e.target.closest("[data-run-api]");
     if (apiBtn) {
+      if (apiBtn.dataset.confirm && !window.confirm(apiBtn.dataset.confirm)) {
+        return;
+      }
       let payload = {};
       if (apiBtn.dataset.payload) {
         try { payload = JSON.parse(apiBtn.dataset.payload); } catch {}
       }
-      runLiveApi(apiBtn.dataset.runApi, payload, apiBtn.dataset.title || "Running action");
+      runLiveApi(apiBtn.dataset.runApi, payload, apiBtn.dataset.title || "Running action", apiBtn);
       return;
     }
 
@@ -2417,6 +2488,12 @@
       if (act) {
         openPromptModal(act.title, act.why, act.prompt_text || "", act.cli_command || "");
       }
+      return;
+    }
+
+    const openRep = e.target.closest("[data-open-report]");
+    if (openRep) {
+      openAuditReport();
       return;
     }
 

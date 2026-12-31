@@ -157,6 +157,180 @@ def enrich_research_sources(workspace: str, research_sources: list[dict], people
     return enriched
 
 
+def _detect_synthesis_and_publish_gaps(
+    ws: str,
+    people: list[dict],
+    claims: list[dict],
+    links: list[dict],
+    proof_arguments: list[dict],
+    contradictions: list[dict],
+    accepted_rs: list[dict],
+) -> tuple[list[str], list[dict], list[str]]:
+    """Detect accepted sources not yet synthesized, locked merges not yet consolidated, and stale published files."""
+    res_id_re = re.compile(r"\bRES-\d{4}-\d{4}\b")
+    referenced_rs: set[str] = set()
+
+    for cl in claims:
+        for ev in cl.get("evidence") or []:
+            sid = str(ev.get("source_id") or "")
+            sp = str(ev.get("source_path") or "")
+            if sid.startswith("RES-"):
+                referenced_rs.add(sid)
+            elif sp.startswith("research_sources/"):
+                parts = sp.split("/")
+                if len(parts) >= 2 and parts[1].startswith("RES-"):
+                    referenced_rs.add(parts[1])
+
+    for item in people + proof_arguments + contradictions:
+        blob = " ".join(
+            str(item.get(k) or "")
+            for k in ("body", "summary", "rationale", "notes", "evidence", "sources")
+        )
+        if "RES-" in blob:
+            referenced_rs.update(res_id_re.findall(blob))
+
+    fam_dir = os.path.join(ws, "03_knowledge", "families")
+    if os.path.isdir(fam_dir):
+        for fn in os.listdir(fam_dir):
+            if fn.endswith(".md") and not fn.startswith("_"):
+                try:
+                    with open(os.path.join(fam_dir, fn), "r", encoding="utf-8", errors="replace") as ff:
+                        txt = ff.read()
+                    if "RES-" in txt:
+                        referenced_rs.update(res_id_re.findall(txt))
+                except OSError:
+                    pass
+
+    unsynthesized_accepted = sorted(
+        str(r.get("id"))
+        for r in accepted_rs
+        if r.get("id") and str(r.get("id")) not in referenced_rs
+    )
+
+    people_ids = {str(p.get("id")) for p in people if p.get("id")}
+    claim_person_ids = {str(cl.get("person_id")) for cl in claims if cl.get("person_id")}
+    active_link_person_ids: set[str] = set()
+    for lk in links:
+        if lk.get("rel_type") != "possible_same_as":
+            if lk.get("from_id"):
+                active_link_person_ids.add(str(lk["from_id"]))
+            if lk.get("to_id"):
+                active_link_person_ids.add(str(lk["to_id"]))
+
+    unconsolidated_merges: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for lk in links:
+        if lk.get("rel_type") == "possible_same_as" and lk.get("resolution") == "merge":
+            from_id = str(lk.get("from_id") or "")
+            to_id = str(lk.get("to_id") or "")
+            canon = str(lk.get("canonical_id") or from_id)
+            retired = to_id if from_id == canon else from_id
+            if (
+                retired
+                and canon
+                and retired != canon
+                and (retired, canon) not in seen_pairs
+                and (retired in people_ids or retired in claim_person_ids or retired in active_link_person_ids)
+            ):
+                seen_pairs.add((retired, canon))
+                unconsolidated_merges.append({
+                    "retired_id": retired,
+                    "canonical_id": canon,
+                    "link_id": str(lk.get("id") or ""),
+                })
+
+    latest_ssot = verify._latest_ssot_mtime(ws)
+    dec_path = os.path.join(ws, "human_input", "decisions.jsonl")
+    if os.path.isfile(dec_path):
+        try:
+            latest_ssot = max(latest_ssot, os.path.getmtime(dec_path))
+        except OSError:
+            pass
+
+    stale_published: list[str] = []
+    if latest_ssot > 0:
+        for rel_pub in (
+            "06_published/family_story/data.js",
+            "06_published/family_tree.ged",
+            "06_published/AUDIT_REPORT.md",
+        ):
+            pub_p = os.path.join(ws, rel_pub)
+            try:
+                if os.path.isfile(pub_p) and (latest_ssot - os.path.getmtime(pub_p)) > 2.0:
+                    stale_published.append(rel_pub)
+            except OSError:
+                pass
+
+    return unsynthesized_accepted, unconsolidated_merges, stale_published
+
+
+def _detect_story_deploy(workspace: str, latest_ssot_mtime: float) -> dict:
+    """Detect public Family Story hosting/deploy configuration and freshness."""
+    ws = os.path.abspath(workspace)
+    deploy_script = os.path.join(ws, "scripts", "build_family_story_site.py")
+    firebase_json = os.path.join(ws, "firebase.json")
+    firebaserc = os.path.join(ws, ".firebaserc")
+
+    has_deploy_script = os.path.isfile(deploy_script)
+    has_firebase = os.path.isfile(firebase_json)
+
+    project_id = ""
+    if os.path.isfile(firebaserc):
+        rc_data = _read_json(firebaserc, {})
+        if isinstance(rc_data, dict):
+            projects = rc_data.get("projects") or {}
+            if isinstance(projects, dict):
+                project_id = str(projects.get("default") or "").strip()
+
+    live_url = f"https://{project_id}.web.app" if project_id else ""
+
+    last_deploy_mtime = 0.0
+    fb_cache_dir = os.path.join(ws, ".firebase")
+    if os.path.isdir(fb_cache_dir):
+        try:
+            for fn in os.listdir(fb_cache_dir):
+                if fn.startswith("hosting.") and fn.endswith(".cache"):
+                    last_deploy_mtime = max(last_deploy_mtime, os.path.getmtime(os.path.join(fb_cache_dir, fn)))
+        except OSError:
+            pass
+
+    last_deployed_at = (
+        datetime.datetime.fromtimestamp(last_deploy_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if last_deploy_mtime > 0
+        else None
+    )
+
+    latest_local_mtime = latest_ssot_mtime
+    for rel_p in (
+        "06_published/family_story/data.js",
+        "06_published/family_story/index.html",
+        "06_published/family_story_site/data.js",
+    ):
+        fp = os.path.join(ws, rel_p)
+        try:
+            if os.path.isfile(fp):
+                latest_local_mtime = max(latest_local_mtime, os.path.getmtime(fp))
+        except OSError:
+            pass
+
+    configured = has_deploy_script or has_firebase
+    deploy_stale = bool(
+        configured
+        and latest_local_mtime > 0
+        and (last_deploy_mtime <= 0 or (latest_local_mtime - last_deploy_mtime) > 2.0)
+    )
+
+    return {
+        "configured": configured,
+        "has_deploy_script": has_deploy_script,
+        "has_firebase": has_firebase,
+        "project_id": project_id,
+        "live_url": live_url,
+        "last_deployed_at": last_deployed_at,
+        "deploy_stale": deploy_stale,
+    }
+
+
 def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool = True) -> dict:
     """Compute full 6-stage workflow state, current focus diagnosis, and prioritized next actions."""
     ws = os.path.abspath(workspace)
@@ -261,6 +435,55 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
     has_report = os.path.isfile(audit_report)
     has_gedcom = os.path.isfile(gedcom_path)
 
+    unsynthesized_accepted, unconsolidated_merges, stale_published = _detect_synthesis_and_publish_gaps(
+        ws, people, claims, links, proof_arguments, contradictions, accepted_rs
+    )
+    latest_ssot_mtime = verify._latest_ssot_mtime(ws)
+    dec_file = os.path.join(ws, "human_input", "decisions.jsonl")
+    if os.path.isfile(dec_file):
+        try:
+            latest_ssot_mtime = max(latest_ssot_mtime, os.path.getmtime(dec_file))
+        except OSError:
+            pass
+    deploy_info = _detect_story_deploy(ws, latest_ssot_mtime)
+    needs_synthesis = bool(dirty_people or dirty_hashes or unsynthesized_accepted or unconsolidated_merges)
+
+    synth_reasons: list[str] = []
+    if unsynthesized_accepted:
+        n = len(unsynthesized_accepted)
+        synth_reasons.append(f"{n} accepted research source{'s' if n != 1 else ''} not yet synthesized")
+    if unconsolidated_merges:
+        n = len(unconsolidated_merges)
+        synth_reasons.append(f"{n} locked merge{'s' if n != 1 else ''} awaiting duplicate consolidation")
+    if dirty_people:
+        n = len(dirty_people)
+        synth_reasons.append(f"{n} updated ancestor profile{'s' if n != 1 else ''}")
+    elif dirty_hashes:
+        n = len(dirty_hashes)
+        synth_reasons.append(f"{n} newly added/changed source file{'s' if n != 1 else ''}")
+
+    synth_prompt_parts: list[str] = []
+    if unsynthesized_accepted:
+        synth_prompt_parts.append(f"accepted research sources ({', '.join(unsynthesized_accepted[:10])})")
+    if unconsolidated_merges:
+        pairs_txt = ", ".join(f"{m['retired_id']}->{m['canonical_id']}" for m in unconsolidated_merges[:8])
+        synth_prompt_parts.append(f"locked merges ({pairs_txt})")
+    if dirty_people:
+        synth_prompt_parts.append(f"{len(dirty_people)} dirty people in 01_catalog/state.json")
+    elif dirty_hashes:
+        synth_prompt_parts.append(f"{len(dirty_hashes)} dirty source hashes in 01_catalog/state.json")
+    if synth_prompt_parts:
+        synthesize_prompt = (
+            f"Run an incremental synthesis pass (gw-synthesize-audit) in workspace {ws} to incorporate "
+            + ", ".join(synth_prompt_parts)
+            + ", then run `gw sync-state`, `gw verify`, and rebuild 06_published/."
+        )
+    else:
+        synthesize_prompt = (
+            f"Run an incremental synthesis pass (gw-synthesize-audit) in workspace {ws} to reconcile any recent "
+            "human decisions and accepted sources, then run `gw sync-state`, `gw verify`, and rebuild 06_published/."
+        )
+
     verify_info = run_verify_structured(ws) if (include_verify and has_manifest) else {
         "passed": False,
         "returncode": -1,
@@ -340,9 +563,9 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
         s3_status = "ready" if uncached_count == 0 else "not_started"
         s3_summary = "Ready to resolve people, score claims (GPS 0–100), and identify contradictions."
         s3_pct = 0
-    elif len(dirty_people) > 0 or len(dirty_hashes) > 0:
+    elif needs_synthesis:
         s3_status = "attention"
-        s3_summary = f"{len(people):,} people & {len(claims):,} claims built; {len(dirty_people)} person(s) need incremental re-synthesis."
+        s3_summary = f"Synthesis pass needed: {'; '.join(synth_reasons)}."
         s3_pct = 85
     elif uncached_count > 0:
         s3_status = "in_progress"
@@ -357,8 +580,14 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
         f"People documented: {len(people):,}",
         f"Scored claims: {len(claims):,} ({len(strong_claims)} Strong, {len(moderate_claims)} Moderate, {len(weak_claims)} Weak/Disputed)",
         f"DNA matches correlated: {len(dna_matches)} | Proof Arguments: {len(proof_arguments)}",
-        f"Entities awaiting incremental update: {len(dirty_people)}",
     ]
+    if unsynthesized_accepted:
+        preview = ", ".join(unsynthesized_accepted[:5]) + ("…" if len(unsynthesized_accepted) > 5 else "")
+        s3_details.append(f"Accepted research sources awaiting synthesis: {len(unsynthesized_accepted)} ({preview})")
+    if unconsolidated_merges:
+        preview = ", ".join(f"{m['retired_id']} → {m['canonical_id']}" for m in unconsolidated_merges[:5])
+        s3_details.append(f"Locked merges awaiting duplicate consolidation: {len(unconsolidated_merges)} ({preview})")
+    s3_details.append(f"Entities awaiting incremental update: {len(dirty_people)}")
 
     # Stage 4: Your Review Queue (Human Adjudication)
     review_items_total = len(unreviewed_rs) + len(pending_merges) + len(open_contras) + len(human_packets)
@@ -423,6 +652,13 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
     ]
 
     # Stage 6: Verify & Publish
+    stale_cli_published = [p for p in stale_published if p != "06_published/AUDIT_REPORT.md"]
+    report_stale = "06_published/AUDIT_REPORT.md" in stale_published
+    deploy_configured = deploy_info["configured"]
+    deploy_stale = deploy_info["deploy_stale"]
+    deploy_url = deploy_info["live_url"]
+    deploy_host = deploy_url.replace("https://", "") if deploy_url else "public hosting"
+
     published_count = sum([has_story, has_report, has_gedcom])
     if not has_synthesis:
         s6_status = "not_started"
@@ -435,20 +671,239 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
     elif published_count < 3:
         s6_status = "in_progress"
         s6_summary = f"Verification passed (0 errors). {published_count}/3 published outputs built."
-        s6_pct = 75
+        s6_pct = 70
+    elif stale_cli_published:
+        s6_status = "attention"
+        s6_summary = (
+            f"Family Story or GEDCOM export is out of date after recent changes "
+            f"({len(stale_cli_published)} file{'s' if len(stale_cli_published) != 1 else ''}) — click Rebuild Story & GEDCOM."
+        )
+        s6_pct = 80
+    elif report_stale or deploy_stale:
+        s6_status = "in_progress"
+        pending_bits = []
+        if report_stale:
+            pending_bits.append("Audit Report needs an AI refresh")
+        if deploy_stale:
+            pending_bits.append(f"Family Story needs redeploy to {deploy_host}")
+        s6_summary = "Verified with 0 errors. Local Story & GEDCOM are up to date — " + "; ".join(pending_bits) + "."
+        s6_pct = 90 if not (report_stale and deploy_stale) else 85
     else:
         s6_status = "complete"
         warn_txt = f" ({len(verify_info['warnings'])} warnings)" if verify_info["warnings"] else ""
-        s6_summary = f"Verified with 0 errors{warn_txt}. Family Story site, Audit Report, and GEDCOM 7.0 are live."
+        deploy_txt = f" Deployed to {deploy_host}." if deploy_configured and deploy_info["last_deployed_at"] else ""
+        s6_summary = f"Verified with 0 errors{warn_txt}. Family Story site, Audit Report, and GEDCOM 7.0 are live.{deploy_txt}"
         s6_pct = 100
 
     err_count = len(verify_info["errors"])
     gate_label = "PASSED (0 errors)" if verify_info["passed"] else f"FAILED ({err_count} errors)"
+    story_label = (
+        "Out of date — rebuild needed"
+        if has_story and "06_published/family_story/data.js" in stale_cli_published
+        else ("Up to date" if has_story else "Not built yet")
+    )
+    report_label = (
+        "Out of date — AI refresh needed (gw-publish-verify)"
+        if has_report and report_stale
+        else ("Up to date" if has_report else "Not built yet")
+    )
+    gedcom_label = (
+        "Out of date — rebuild needed"
+        if has_gedcom and "06_published/family_tree.ged" in stale_cli_published
+        else ("Up to date" if has_gedcom else "Not built yet")
+    )
     s6_details = [
-        f"Mechanical Verification Gate: {gate_label}",
-        f"Family Story Site: {'Built' if has_story else 'Not built yet'}",
-        f"Audit Report: {'Built' if has_report else 'Not built yet'}",
-        f"GEDCOM 7.0 Export: {'Built' if has_gedcom else 'Not built yet'}",
+        f"Audit Report (Antigravity): {report_label}",
+        f"Mechanical Verification Gate (Local): {gate_label}",
+        f"Family Story Site (Local): {story_label}",
+        f"GEDCOM 7.0 Export (Local): {gedcom_label}",
+    ]
+
+    story_and_gedcom_stale = bool(stale_cli_published) or not has_story or not has_gedcom
+    s6_substeps = [
+        {
+            "step": 1,
+            "id": "audit_report",
+            "title": "Draft / Refresh Audit Report (AUDIT_REPORT.md)",
+            "runner": "antigravity",
+            "runner_label": "Run in Antigravity",
+            "status": (
+                "not_started"
+                if not has_synthesis
+                else ("attention" if (not has_report or report_stale) else "complete")
+            ),
+            "status_label": (
+                "Waiting"
+                if not has_synthesis
+                else ("Not built yet" if not has_report else ("Needs AI refresh" if report_stale else "Up to date"))
+            ),
+            "note": (
+                "Narrative report written by Antigravity from your verified claims, contradictions, and decisions (cannot be overwritten by the local rebuild button)."
+                if report_stale or not has_report
+                else "Up to date with your latest canonical records and decisions."
+            ),
+            "primary_action": {
+                "type": "wf_prompt",
+                "prompt_key": "refresh_report",
+                "label": "Copy Refresh Report Prompt" if has_report else "Copy Generate Report Prompt",
+                "style": "primary" if (has_synthesis and (not has_report or report_stale)) else "subtle",
+            },
+            "secondary_action": (
+                {"type": "open_report", "label": "Read Report"}
+                if has_report
+                else None
+            ),
+        },
+        {
+            "step": 2,
+            "id": "verify_gate",
+            "title": "Run Mechanical Verification Gate",
+            "runner": "local",
+            "runner_label": "1-Click Local",
+            "status": (
+                "not_started"
+                if not has_synthesis
+                else ("complete" if verify_info["passed"] else "attention")
+            ),
+            "status_label": (
+                "Waiting"
+                if not has_synthesis
+                else (
+                    f"Passed · {len(verify_info['warnings'])} warn"
+                    if verify_info["passed"] and verify_info["warnings"]
+                    else ("Passed · 0 errors" if verify_info["passed"] else f"Failed · {err_count} errors")
+                )
+            ),
+            "note": (
+                verify_info["summary_line"]
+                if verify_info.get("summary_line")
+                else "Verifies every source path, GPS score calculation, Dual-Source contradiction, and human lock."
+            ),
+            "primary_action": {
+                "type": "api",
+                "endpoint": "/api/verify",
+                "payload": {},
+                "title": "Mechanical Verification Gate",
+                "label": "Run Verify Gate",
+                "style": "primary" if (has_synthesis and not verify_info["passed"]) else "subtle",
+            },
+        },
+        {
+            "step": 3,
+            "id": "blind_critic",
+            "title": "Independent Blind Critic Review",
+            "runner": "antigravity",
+            "runner_label": "Run in Antigravity",
+            "status": "not_started" if not has_synthesis else "ready",
+            "status_label": "Waiting" if not has_synthesis else "Release Gate",
+            "note": "Adversarial peer-review subagent checking raw evidence, GPS math, and zero-jargon compliance (>= 9.0/10 & 0 Blockers before sharing).",
+            "primary_action": {
+                "type": "wf_prompt",
+                "prompt_key": "blind_critic",
+                "label": "Copy Blind Critic Prompt",
+                "style": "subtle",
+            },
+        },
+        {
+            "step": 4,
+            "id": "story_and_gedcom",
+            "title": "Build Family Story Site & Export GEDCOM 7.0",
+            "runner": "local",
+            "runner_label": "1-Click Local",
+            "status": (
+                "not_started"
+                if not has_synthesis
+                else ("attention" if story_and_gedcom_stale else "complete")
+            ),
+            "status_label": (
+                "Waiting"
+                if not has_synthesis
+                else ("Needs rebuild" if story_and_gedcom_stale else "Up to date")
+            ),
+            "note": (
+                "Compiles your verified people, family tree, claims, and thumbnails into 06_published/family_story/ and exports family_tree.ged."
+                if story_and_gedcom_stale
+                else f"Family Story site ({len(people):,} people, {len(claims):,} claims) and GEDCOM 7.0 export are up to date."
+            ),
+            "primary_action": {
+                "type": "api",
+                "endpoint": "/api/rebuild",
+                "payload": {},
+                "title": "Rebuild Family Story & GEDCOM",
+                "label": "Rebuild Story & GEDCOM",
+                "style": "primary" if (has_synthesis and story_and_gedcom_stale) else "subtle",
+            },
+            "secondary_action": (
+                {"type": "link", "href": "/story/", "label": "Open Local Preview ↗"}
+                if has_story
+                else None
+            ),
+        },
+        {
+            "step": 5,
+            "id": "deploy_story",
+            "title": (
+                f"Redeploy Public Family Story ({deploy_host})"
+                if deploy_configured and deploy_url
+                else "Redeploy Public Family Story Site"
+            ),
+            "runner": "local" if deploy_configured else "antigravity",
+            "runner_label": "1-Click Local" if deploy_configured else "Hosting Setup",
+            "status": (
+                "not_started"
+                if not has_synthesis
+                else (
+                    "ready"
+                    if not deploy_configured
+                    else ("attention" if deploy_stale else "complete")
+                )
+            ),
+            "status_label": (
+                "Waiting"
+                if not has_synthesis
+                else (
+                    "Not configured"
+                    if not deploy_configured
+                    else (
+                        "Never deployed"
+                        if not deploy_info["last_deployed_at"]
+                        else ("Needs redeploy" if deploy_stale else "Deployed")
+                    )
+                )
+            ),
+            "note": (
+                "Configure Firebase Hosting (firebase.json + .firebaserc) or a deploy script to publish 06_published/family_story/ online."
+                if not deploy_configured
+                else (
+                    f"Rebuilds the sanitized public bundle (stripping internal Workbench/audit state), refreshes individual stories, runs verify, and deploys to {deploy_url}."
+                    if deploy_stale
+                    else f"Public Family Story site is up to date on {deploy_url or 'Firebase Hosting'}."
+                )
+            ),
+            "primary_action": (
+                {
+                    "type": "api",
+                    "endpoint": "/api/deploy-story",
+                    "payload": {},
+                    "title": f"Redeploy Family Story ({deploy_host})",
+                    "label": "Redeploy Family Story",
+                    "style": "primary" if (has_synthesis and deploy_stale and verify_info["passed"]) else "subtle",
+                    "confirm": f"Build the sanitized public bundle, run verify, and deploy Family Story live to {deploy_url or 'Firebase Hosting'}?",
+                }
+                if deploy_configured
+                else {
+                    "type": "wf_prompt",
+                    "prompt_key": "deploy_story",
+                    "label": "Copy Deploy Prompt",
+                    "style": "subtle",
+                }
+            ),
+            "secondary_action": (
+                {"type": "link", "href": deploy_url, "label": "Open Live Site ↗"}
+                if deploy_url
+                else None
+            ),
+        },
     ]
 
     stages = [
@@ -516,6 +971,7 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
             "progress_pct": s6_pct,
             "summary": s6_summary,
             "details": s6_details,
+            "substeps": s6_substeps,
             "tab_target": "health",
         },
     ]
@@ -591,17 +1047,22 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
                 "cli_command": f'python3 "{gw_cli}" media-extract --workspace "{ws}" --include-text --workers 4',
             })
 
-        if len(dirty_people) > 0:
+        if needs_synthesis:
+            pending_synth_count = len(unsynthesized_accepted) + len(unconsolidated_merges) + len(dirty_people)
+            badge_txt = f"{pending_synth_count} Pending" if pending_synth_count > 0 else "Synthesis Needed"
             next_actions.append({
                 "id": "incremental_resynth",
                 "priority": "high",
                 "category": "agent",
-                "badge": f"{len(dirty_people)} Affected",
-                "title": f"Re-synthesize {len(dirty_people)} updated ancestor profile{'s' if len(dirty_people) != 1 else ''}",
-                "why": "New or changed source files affect existing people — an incremental pass updates their claims and scores.",
-                "button_label": "Copy Re-Synthesis Prompt",
+                "badge": badge_txt,
+                "title": "Run an incremental synthesis pass",
+                "why": (
+                    f"Changes waiting to be folded into your knowledge graph: {'; '.join(synth_reasons)}. "
+                    "Accepting evidence or locking a merge records your decision, but a synthesis pass is needed to author new claims, consolidate duplicate people, and update narratives."
+                ),
+                "button_label": "Copy Synthesis Prompt",
                 "action_type": "prompt",
-                "prompt_text": f"Run incremental re-synthesis (gw-synthesize-audit) for the {len(dirty_people)} dirty people in {ws}/01_catalog/state.json, then verify and rebuild 06_published/.",
+                "prompt_text": synthesize_prompt,
                 "cli_command": f'python3 "{gw_cli}" sync-state --workspace "{ws}"',
             })
 
@@ -667,19 +1128,69 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
                 "payload": {"dry_run": True},
             })
 
-        if has_synthesis and (not has_story or not has_gedcom):
+        if has_synthesis and (not has_story or not has_gedcom or stale_cli_published):
+            is_stale_only = has_story and has_gedcom and bool(stale_cli_published)
             next_actions.append({
                 "id": "build_published",
-                "priority": "medium",
+                "priority": "high" if is_stale_only else "medium",
                 "category": "cli",
-                "badge": "Publish",
-                "title": "Build Family Story site & GEDCOM 7.0 export",
-                "why": "Compiles all verified claims, people, and proof arguments into a browsable family website and tree file.",
+                "badge": f"{len(stale_cli_published)} Stale" if is_stale_only else "Publish",
+                "title": (
+                    "Rebuild Family Story site & GEDCOM export"
+                    if is_stale_only
+                    else "Build Family Story site & GEDCOM 7.0 export"
+                ),
+                "why": (
+                    "Recent decisions or ledger updates are newer than your published Family Story site or GEDCOM export. Click to rebuild them locally."
+                    if is_stale_only
+                    else "Compiles all verified claims, people, and proof arguments into a browsable family website and tree file."
+                ),
                 "button_label": "Rebuild Now",
                 "action_type": "api",
                 "endpoint": "/api/rebuild",
                 "payload": {},
             })
+
+        if has_synthesis and deploy_configured and deploy_stale and verify_info["passed"]:
+            next_actions.append({
+                "id": "deploy_story",
+                "priority": "medium",
+                "category": "cli",
+                "badge": "Public Site",
+                "title": f"Redeploy Family Story to {deploy_host}",
+                "why": "Your local Family Story site has newer changes than the last Firebase Hosting deploy. Redeploy to share the updated tree & stories with family.",
+                "button_label": "Redeploy Now",
+                "action_type": "api",
+                "endpoint": "/api/deploy-story",
+                "payload": {},
+                "confirm": f"Build the sanitized public bundle, run verify, and deploy Family Story live to {deploy_url or 'Firebase Hosting'}?",
+            })
+
+        if has_synthesis and (not has_report or report_stale):
+            next_actions.append({
+                "id": "refresh_audit_report",
+                "priority": "low" if has_report else "medium",
+                "category": "agent",
+                "badge": "AI Report" if has_report else "Publish",
+                "title": (
+                    "Refresh AUDIT_REPORT.md after recent updates"
+                    if has_report
+                    else "Generate AUDIT_REPORT.md"
+                ),
+                "why": (
+                    "Your Family Story site and GEDCOM rebuild automatically, while the narrative Audit Report is refreshed by Antigravity from your latest verified claims and decisions."
+                ),
+                "button_label": "Copy Report Prompt",
+                "action_type": "prompt",
+                "prompt_text": (
+                    f"Refresh 06_published/AUDIT_REPORT.md in workspace {ws} following gw-publish-verify from the current canonical SSoT "
+                    "(01_catalog/manifest.json, 03_knowledge/, 04_audit/), run `gw verify --workspace "
+                    f"{ws}`, and confirm 0 errors."
+                ),
+            })
+
+    _prio_rank = {"high": 0, "medium": 1, "low": 2}
+    next_actions.sort(key=lambda a: _prio_rank.get(a.get("priority", "medium"), 1))
 
     # --- Compute Hero Focus Narrative & Overall Progress ---
     focus_person = _extract_focus_person(bundle.get("goals", ""))
@@ -730,14 +1241,34 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
                 "Finish extracting the remaining queue to fold new records into your family history."
             )
             active_stage_id = "extract"
+        elif needs_synthesis:
+            phase_label = "Phase 3 · Synthesis Pass Needed"
+            headline = "Run a synthesis pass to fold your recent changes into the tree"
+            subheadline = (
+                f"Pending synthesis: {'; '.join(synth_reasons)}. "
+                "Copy the synthesis prompt below to update claims, consolidate merged people, and refresh published outputs."
+            )
+            active_stage_id = "synthesize"
         elif unreviewed_rs or open_by_sev["CRITICAL"] > 0 or pending_merges:
             phase_label = "Phase 4 · Your Review & Research Cycle"
-            headline = "Published & verified — your family history is ready for your review"
+            headline = (
+                "Recent decisions recorded — rebuild Family Story & continue review"
+                if stale_cli_published
+                else "Published & verified — your family history is ready for your review"
+            )
             subheadline = (
                 f"You have {len(unreviewed_rs)} unreviewed research find(s), {open_by_sev['CRITICAL']} critical contradiction(s), "
                 f"and {len(pending_merges)} possible duplicate match(es) waiting for your decision."
             )
             active_stage_id = "review"
+        elif stale_cli_published:
+            phase_label = "Phase 6 · Rebuild Published Outputs"
+            headline = "Recent decisions recorded — rebuild to update Family Story & GEDCOM"
+            subheadline = (
+                f"{len(stale_cli_published)} published output(s) are older than your latest decisions and claims. "
+                "Click Rebuild Now to publish the updated tree."
+            )
+            active_stage_id = "publish"
         else:
             phase_label = "Published & Up to Date"
             headline = "Everything is extracted, verified, and published"
@@ -768,6 +1299,9 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
             "has_story_site": has_story,
             "has_audit_report": has_report,
             "has_gedcom": has_gedcom,
+            "has_story_deploy": deploy_configured,
+            "deploy_url": deploy_url,
+            "deploy_project": deploy_info["project_id"],
         },
         "timestamps": {
             "state_updated_at": state_json.get("updated_at"),
@@ -776,6 +1310,7 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
             "report_updated_at": _iso_mtime(audit_report),
             "gedcom_updated_at": _iso_mtime(gedcom_path),
             "last_sync_at": last_sync.get("ts") if last_sync else None,
+            "last_deployed_at": deploy_info["last_deployed_at"],
         },
         "last_sync": last_sync,
         "counts": {
@@ -787,6 +1322,13 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
             "media_queue_pending": media_pending,
             "media_queue_batches": media_batches,
             "dirty_people": len(dirty_people),
+            "unsynthesized_accepted_sources": len(unsynthesized_accepted),
+            "unconsolidated_merges": len(unconsolidated_merges),
+            "needs_synthesis": needs_synthesis,
+            "stale_published_outputs": len(stale_published),
+            "stale_cli_published_outputs": len(stale_cli_published),
+            "report_stale": report_stale,
+            "deploy_stale": deploy_stale,
             "people": len(people),
             "claims": len(claims),
             "claims_strong": len(strong_claims),
@@ -817,6 +1359,7 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
             "pii_warnings": len(pii_warnings),
         },
         "prompts": {
+            "synthesize": synthesize_prompt,
             "blind_critic": (
                 f"Run an independent gw-blind-critic review on workspace {ws} against references/blind-critic-checklist.md "
                 "and report any blockers, major flaws, and overall readiness score."
@@ -828,6 +1371,13 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
             "extract_queue": (
                 f"Drain the pending media extraction queue in workspace {ws} following gw-ingest-extract, "
                 "then run incremental synthesis on dirty people, verify, and rebuild 06_published/."
+            ),
+            "refresh_report": (
+                f"Refresh 06_published/AUDIT_REPORT.md in workspace {ws} following gw-publish-verify from the current canonical SSoT "
+                "(01_catalog/manifest.json, 03_knowledge/, 04_audit/), run `gw verify`, and confirm 0 errors."
+            ),
+            "deploy_story": (
+                f"Build and deploy the public Family Story site in workspace {ws} to Firebase Static Hosting (confirming 0 verify errors and stripping internal Workbench/audit state)."
             ),
         },
     }
