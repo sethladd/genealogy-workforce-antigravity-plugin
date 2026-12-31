@@ -20,6 +20,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import research_io  # noqa: E402
 import state_graph  # noqa: E402
 import verify  # noqa: E402
 
@@ -264,6 +265,55 @@ def _detect_synthesis_and_publish_gaps(
     return unsynthesized_accepted, unconsolidated_merges, stale_published
 
 
+def _detect_critic_status(workspace: str, latest_ssot_mtime: float, report_path: str) -> dict:
+    """Read 04_audit/blind_critic_reviews.jsonl and determine latest Blind Critic pass & freshness."""
+    ws = os.path.abspath(workspace)
+    log_path = os.path.join(ws, "04_audit", "blind_critic_reviews.jsonl")
+    reviews = state_graph.read_jsonl(log_path)
+    if not reviews:
+        return {
+            "has_review": False,
+            "latest": None,
+            "passed": False,
+            "stale": False,
+            "review_count": 0,
+        }
+    latest = reviews[-1]
+    score = float(latest.get("score") or 0.0)
+    blockers = int(latest.get("blockers") or 0)
+    passed = bool(latest.get("passed", score >= 9.0 and blockers == 0))
+
+    stale = False
+    rep_sha = latest.get("report_sha256") or ""
+    if rep_sha and os.path.isfile(report_path):
+        try:
+            if research_io.sha256_file(report_path) != rep_sha:
+                stale = True
+        except OSError:
+            pass
+
+    ts_str = latest.get("ts") or ""
+    if ts_str:
+        try:
+            dt = datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            rev_mtime = dt.timestamp()
+            ref_mtime = latest_ssot_mtime
+            if os.path.isfile(report_path):
+                ref_mtime = max(ref_mtime, os.path.getmtime(report_path))
+            if ref_mtime - rev_mtime > 5.0:
+                stale = True
+        except Exception:
+            pass
+
+    return {
+        "has_review": True,
+        "latest": latest,
+        "passed": passed,
+        "stale": stale,
+        "review_count": len(reviews),
+    }
+
+
 def _detect_story_deploy(workspace: str, latest_ssot_mtime: float) -> dict:
     """Detect public Family Story hosting/deploy configuration and freshness."""
     ws = os.path.abspath(workspace)
@@ -446,6 +496,7 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
         except OSError:
             pass
     deploy_info = _detect_story_deploy(ws, latest_ssot_mtime)
+    critic_info = _detect_critic_status(ws, latest_ssot_mtime, audit_report)
     needs_synthesis = bool(dirty_people or dirty_hashes or unsynthesized_accepted or unconsolidated_merges)
 
     synth_reasons: list[str] = []
@@ -794,14 +845,56 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
             "title": "Independent Blind Critic Review",
             "runner": "antigravity",
             "runner_label": "Run in Antigravity",
-            "status": "not_started" if not has_synthesis else "ready",
-            "status_label": "Waiting" if not has_synthesis else "Release Gate",
-            "note": "Adversarial peer-review subagent checking raw evidence, GPS math, and zero-jargon compliance (>= 9.0/10 & 0 Blockers before sharing).",
+            "status": (
+                "not_started"
+                if not has_synthesis
+                else (
+                    "ready"
+                    if not critic_info["has_review"]
+                    else (
+                        "attention"
+                        if not critic_info["passed"]
+                        else ("in_progress" if critic_info["stale"] else "complete")
+                    )
+                )
+            ),
+            "status_label": (
+                "Waiting"
+                if not has_synthesis
+                else (
+                    "Not run yet"
+                    if not critic_info["has_review"]
+                    else (
+                        f"Failed · {critic_info['latest']['score']:.1f}/10 ({critic_info['latest']['blockers']} blocker{'s' if critic_info['latest']['blockers'] != 1 else ''})"
+                        if not critic_info["passed"]
+                        else (
+                            f"Passed {critic_info['latest']['score']:.1f}/10 · Stale"
+                            if critic_info["stale"]
+                            else f"Passed · {critic_info['latest']['score']:.1f}/10 (0 blockers)"
+                        )
+                    )
+                )
+            ),
+            "note": (
+                "Adversarial peer-review subagent checking raw evidence, GPS math, and zero-jargon compliance (>= 9.0/10 & 0 Blockers before sharing). Run in Antigravity or click Log Result if already completed."
+                if not critic_info["has_review"]
+                else (
+                    (f"{critic_info['latest'].get('summary')} " if critic_info["latest"].get("summary") else "")
+                    + f"(Reviewed {critic_info['latest'].get('ts', '')}; "
+                    + f"{critic_info['latest'].get('majors', 0)} major, {critic_info['latest'].get('minors', 0)} minor"
+                    + ("; newer edits detected — re-run before final release" if critic_info["stale"] else "")
+                    + ")."
+                )
+            ),
             "primary_action": {
                 "type": "wf_prompt",
                 "prompt_key": "blind_critic",
                 "label": "Copy Blind Critic Prompt",
-                "style": "subtle",
+                "style": "primary" if (has_synthesis and critic_info["has_review"] and not critic_info["passed"]) else "subtle",
+            },
+            "secondary_action": {
+                "type": "log_critic",
+                "label": "Log Result",
             },
         },
         {
@@ -1293,6 +1386,7 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
         "stages": stages,
         "next_actions": next_actions,
         "verify": verify_info,
+        "blind_critic": critic_info,
         "capabilities": {
             "has_drive_sync": has_drive_sync,
             "has_gemini_key": bool(os.environ.get("GEMINI_API_KEY")),
@@ -1361,8 +1455,9 @@ def compute_workflow_status(workspace: str, bundle: dict, include_verify: bool =
         "prompts": {
             "synthesize": synthesize_prompt,
             "blind_critic": (
-                f"Run an independent gw-blind-critic review on workspace {ws} against references/blind-critic-checklist.md "
-                "and report any blockers, major flaws, and overall readiness score."
+                f"Run an independent gw-blind-critic review on workspace {ws} against references/blind-critic-checklist.md, "
+                "report any blockers, major flaws, and overall readiness score, and then persist the review result via: "
+                f'python3 "{gw_cli}" log-critic --workspace "{ws}" --score <score> --blockers <n> --majors <n> --minors <n> --summary "<one-line summary>"'
             ),
             "research_sprint": (
                 f"Run a bounded gw-research-sprint on the highest-priority open Tier-1 tickets in workspace {ws}, "

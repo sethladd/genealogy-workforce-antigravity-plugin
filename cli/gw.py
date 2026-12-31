@@ -32,6 +32,7 @@ def dispatch(argv: list[str]) -> None:
             "  workbench             Build/serve localhost Researcher Workbench\n"
             "  export-gedcom         Export canonical SSoT to GEDCOM 7.0\n"
             "  log-search            Check or append to anti-duplication search_log.jsonl\n"
+            "  log-critic            Record an Independent Blind Critic review in 04_audit/blind_critic_reviews.jsonl\n"
             "  add-research-source   Intake external artifact into research_sources/\n"
             "  decision              Append a human decision and replay state\n"
         )
@@ -82,6 +83,10 @@ def dispatch(argv: list[str]) -> None:
     elif cmd == "log-search":
         import research_io
         sys.argv = ["gw log-search", "log-search"] + rest
+        research_io.main()
+    elif cmd == "log-critic":
+        import research_io
+        sys.argv = ["gw log-critic", "log-critic"] + rest
         research_io.main()
     elif cmd == "add-research-source":
         import research_io

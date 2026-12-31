@@ -16,6 +16,8 @@
     mergeQuery: "",
     researchSub: "queue",
     researchTier: "ALL",
+    dnaFilter: "all",
+    dnaQuery: "",
     healthLogQuery: "",
   };
 
@@ -879,6 +881,7 @@
     setBadge("badge-contradictions", c.contradictions_open, (c.contradictions_by_severity?.CRITICAL || 0) > 0 ? "bad" : "");
     setBadge("badge-merges", c.merges_pending, c.merges_pending > 0 ? "warn" : "");
     setBadge("badge-research", c.research_queue_open, "");
+    setBadge("badge-dna", c.dna_matches, "");
     setBadge("badge-health", (v.errors || []).length, "bad");
 
     if (!SELECTED_STAGE_ID) {
@@ -1117,6 +1120,9 @@
     if (act.type === "open_report") {
       return `<button type="button" class="btn btn-subtle btn-sm" data-open-report="1">${esc(act.label)}</button>`;
     }
+    if (act.type === "log_critic") {
+      return `<button type="button" class="btn btn-subtle btn-sm" data-open-critic-modal="1">${esc(act.label)}</button>`;
+    }
     if (act.type === "link") {
       return `<a class="btn btn-subtle btn-sm" href="${esc(act.href)}" target="_blank" rel="noopener">${esc(act.label)}</a>`;
     }
@@ -1171,7 +1177,8 @@
       return `
         <button type="button" class="btn btn-primary btn-sm" data-copy-wf-prompt="synthesize">Copy Synthesis Prompt</button>
         <button type="button" class="btn btn-subtle btn-sm" data-run-api="/api/sync-state" data-title="Sync State & Dashboards">Sync State Now</button>
-        <button type="button" class="btn btn-subtle btn-sm" data-goto-tab="research">Inspect Claims &amp; DNA</button>
+        <button type="button" class="btn btn-subtle btn-sm" data-goto-tab="research">Research Queue</button>
+        <button type="button" class="btn btn-subtle btn-sm" data-goto-tab="dna">DNA Evidence</button>
       `;
     }
     if (stage.id === "review") {
@@ -1999,14 +2006,17 @@
   }
 
   /* ============================================================
-     TAB 5: RESEARCH, WEAK CLAIMS, DNA & PACKETS
+     TAB 5: RESEARCH QUEUE (ACTIONABLE INVESTIGATIONS)
      ============================================================ */
   function renderResearch(root) {
     const queue = STATE.research_queue || [];
     const weak = (STATE.claims || []).filter((c) => (c.score || 0) < 65).sort((a, b) => (a.score || 0) - (b.score || 0));
-    const dna = STATE.dna_matches || [];
     const packets = STATE.human_packets || [];
     const queuedSet = new Set((STATE.research_requests || []).map((r) => r.ticket_id));
+
+    if (!["queue", "weak", "packets"].includes(FILTERS.researchSub)) {
+      FILTERS.researchSub = "queue";
+    }
 
     let bodyHtml = "";
     if (FILTERS.researchSub === "queue") {
@@ -2036,10 +2046,13 @@
                       .map((t) => {
                         const tid = t.ticket_id || t.id || t.claim_or_contradiction_id || "";
                         const isQueued = queuedSet.has(tid);
+                        const personCell = t.person_id
+                          ? renderPersonChip(t.person_id, t.subject || t.person_id)
+                          : `<strong>${esc(t.subject || "")}</strong>`;
                         return `
                           <tr>
                             <td><span class="pill ${Number(t.tier) === 1 ? "bad" : Number(t.tier) === 2 ? "warn" : "neutral"}">Tier ${esc(t.tier)}</span></td>
-                            <td><strong>${esc(t.subject || t.person_id || "")}</strong></td>
+                            <td>${personCell}</td>
                             <td><code>${esc(tid)}</code></td>
                             <td>${esc(t.goal || t.description || "")}</td>
                             <td style="white-space:nowrap">
@@ -2067,6 +2080,9 @@
                       .map((c) => {
                         const sc = Number(c.score || 0);
                         const barColor = sc < 40 ? "var(--bad)" : "var(--warn)";
+                        const subjHtml = c.person_id
+                          ? renderPersonChip(c.person_id, c.subject || c.person_id)
+                          : `<strong>${esc(c.subject)}</strong>`;
                         return `
                           <tr>
                             <td>
@@ -2077,8 +2093,8 @@
                             </td>
                             <td><span class="pill ${sc < 40 ? "bad" : "warn"}">${esc(c.tier)}</span></td>
                             <td>
-                              <strong>${esc(c.subject)}</strong>
-                              <div class="muted-sm" style="margin:0.15rem 0 0">${esc(c.assertion || c.value || "")}</div>
+                              ${subjHtml}
+                              <div class="muted-sm" style="margin:0.25rem 0 0">${esc(c.assertion || c.value || "")}</div>
                             </td>
                             <td class="muted">${esc(c.weaknesses || "")}</td>
                             <td><button type="button" class="btn btn-sm btn-subtle" data-queue-research="${esc(c.id)}">Research</button></td>
@@ -2087,33 +2103,6 @@
                       })
                       .join("")
                   : `<tr><td colspan="5" class="muted">No weak claims below 65 GPS.</td></tr>`
-              }
-            </tbody>
-          </table>
-        </div>
-      `;
-    } else if (FILTERS.researchSub === "dna") {
-      bodyHtml = `
-        <div class="card table-wrap">
-          <table>
-            <thead><tr><th>Match</th><th>Shared cM</th><th>Predicted Relationship</th><th>Plausibility</th><th>Triangulation</th></tr></thead>
-            <tbody>
-              ${
-                dna.length
-                  ? dna
-                      .map(
-                        (d) => `
-                          <tr>
-                            <td><strong>${esc(d.match_name || d.id)}</strong></td>
-                            <td class="tabular">${esc(d.shared_cm != null ? `${d.shared_cm} cM` : "—")}</td>
-                            <td>${esc(d.predicted_relationship || "—")}</td>
-                            <td><span class="pill ${esc(d.plausibility || "neutral")}">${esc(d.plausibility || "Unchecked")}</span></td>
-                            <td>${esc(d.triangulated_group || "None")}</td>
-                          </tr>
-                        `
-                      )
-                      .join("")
-                  : `<tr><td colspan="5" class="muted">No DNA matches logged yet.</td></tr>`
               }
             </tbody>
           </table>
@@ -2143,22 +2132,153 @@
     root.innerHTML = `
       <div class="section-header">
         <div>
-          <h2>Research Queue, Weak Claims &amp; DNA</h2>
-          <p>Prioritize brick walls, inspect low-scoring GPS claims, and track BCG genetic genealogy evidence.</p>
+          <h2>Research Queue</h2>
+          <p>Actionable archival investigations, weak claims needing stronger primary records, and offline courthouse packets — pick any item to launch a research sprint.</p>
         </div>
       </div>
 
       <div class="filter-bar">
         <div class="segmented">
-          <button type="button" class="seg-btn ${FILTERS.researchSub === "queue" ? "active" : ""}" data-rsub="queue">Research Queue (${queue.filter((t) => t.status !== "resolved").length})</button>
+          <button type="button" class="seg-btn ${FILTERS.researchSub === "queue" ? "active" : ""}" data-rsub="queue">Open Tickets (${queue.filter((t) => t.status !== "resolved").length})</button>
           <button type="button" class="seg-btn ${FILTERS.researchSub === "weak" ? "active" : ""}" data-rsub="weak">Weak Claims (${weak.length})</button>
-          <button type="button" class="seg-btn ${FILTERS.researchSub === "dna" ? "active" : ""}" data-rsub="dna">DNA Matches (${dna.length})</button>
-          <button type="button" class="seg-btn ${FILTERS.researchSub === "packets" ? "active" : ""}" data-rsub="packets">Human Action Packets (${packets.length})</button>
+          <button type="button" class="seg-btn ${FILTERS.researchSub === "packets" ? "active" : ""}" data-rsub="packets">Offline Action Packets (${packets.length})</button>
         </div>
       </div>
 
       ${bodyHtml}
     `;
+  }
+
+  /* ============================================================
+     TAB 6: DNA EVIDENCE (BCG STANDARDS 51-57 LEDGER)
+     ============================================================ */
+  function renderDna(root) {
+    const dna = STATE.dna_matches || [];
+    const plausibleCount = dna.filter((d) => String(d.plausibility || "").toLowerCase() === "plausible").length;
+    const unquantCount = dna.filter((d) => d.shared_cm == null || Number(d.shared_cm) <= 0).length;
+    const endogamyCount = dna.filter((d) => Boolean(d.endogamy_caveat)).length;
+    const testers = new Set(dna.map((d) => d.tester_name || d.tester_id).filter(Boolean));
+    const q = FILTERS.dnaQuery.trim().toLowerCase();
+
+    const filtered = dna.filter((d) => {
+      if (FILTERS.dnaFilter === "plausible" && String(d.plausibility || "").toLowerCase() !== "plausible") return false;
+      if (FILTERS.dnaFilter === "unquantified" && d.shared_cm != null && Number(d.shared_cm) > 0) return false;
+      if (FILTERS.dnaFilter === "endogamy" && !d.endogamy_caveat) return false;
+      if (q) {
+        const hay = `${d.id || ""} ${d.match_name || ""} ${d.tester_name || ""} ${d.predicted_relationship || ""} ${d.triangulated_group || ""} ${d.notes || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    root.innerHTML = `
+      <div class="section-header">
+        <div>
+          <h2>DNA Evidence Ledger</h2>
+          <p>Genetic genealogy matches evaluated against BCG Standards 51–57 (Shared cM plausibility, triangulation clusters, and endogamy caveats). Reference data supporting your Proof Arguments.</p>
+        </div>
+      </div>
+
+      <section class="kpi-grid" style="margin-top:0;margin-bottom:1rem">
+        <div class="kpi-tile" style="cursor:default">
+          <div class="kpi-label">Logged DNA Matches</div>
+          <div class="kpi-value">${dna.length}</div>
+          <div class="kpi-sub">Across ${testers.size} tested kit${testers.size === 1 ? "" : "s"}</div>
+        </div>
+        <div class="kpi-tile" style="cursor:default">
+          <div class="kpi-label">Plausible (BCG)</div>
+          <div class="kpi-value" style="color:var(--ok)">${plausibleCount}</div>
+          <div class="kpi-sub">Within Shared cM bounds</div>
+        </div>
+        <div class="kpi-tile" style="cursor:default">
+          <div class="kpi-label">Unquantified / Pending cM</div>
+          <div class="kpi-value" style="color:${unquantCount > 0 ? "var(--warn)" : "var(--ink)"}">${unquantCount}</div>
+          <div class="kpi-sub">Awaiting segment / cM export</div>
+        </div>
+        <div class="kpi-tile" style="cursor:default">
+          <div class="kpi-label">Endogamy Caveats</div>
+          <div class="kpi-value">${endogamyCount}</div>
+          <div class="kpi-sub">Flagged for conservative weighting</div>
+        </div>
+      </section>
+
+      <div class="filter-bar">
+        <div class="segmented">
+          <button type="button" class="seg-btn ${FILTERS.dnaFilter === "all" ? "active" : ""}" data-dna-filter="all">All (${dna.length})</button>
+          <button type="button" class="seg-btn ${FILTERS.dnaFilter === "plausible" ? "active" : ""}" data-dna-filter="plausible">Plausible (${plausibleCount})</button>
+          <button type="button" class="seg-btn ${FILTERS.dnaFilter === "unquantified" ? "active" : ""}" data-dna-filter="unquantified">Needs cM (${unquantCount})</button>
+          ${endogamyCount > 0 ? `<button type="button" class="seg-btn ${FILTERS.dnaFilter === "endogamy" ? "active" : ""}" data-dna-filter="endogamy">Endogamy (${endogamyCount})</button>` : ""}
+        </div>
+        <input id="dnaSearchInput" class="input input-search" type="search" placeholder="Search match, tester, cluster, or notes…" value="${esc(FILTERS.dnaQuery)}" />
+      </div>
+
+      <div class="card table-wrap">
+        <table>
+          <thead><tr><th>Match &amp; Tester</th><th>Shared cM</th><th>Predicted Rel</th><th>BCG Status</th><th>Cluster &amp; Correlation Notes</th></tr></thead>
+          <tbody>
+            ${
+              filtered.length
+                ? filtered
+                    .map((d) => {
+                      const cm = d.shared_cm != null && Number(d.shared_cm) > 0 ? `${d.shared_cm} cM` : null;
+                      const matchHtml = d.match_person_id
+                        ? renderPersonChip(d.match_person_id, d.match_name || d.match_person_id)
+                        : `<strong>${esc(d.match_name || d.id)}</strong>`;
+                      const testerHtml = d.tester_id
+                        ? renderPersonChip(d.tester_id, d.tester_name || d.tester_id)
+                        : d.tester_name
+                        ? `<span>${esc(d.tester_name)}</span>`
+                        : "";
+                      const plaus = String(d.plausibility || "unchecked");
+                      const plausCls = plaus === "plausible" ? "ok" : plaus === "implausible" ? "bad" : "neutral";
+                      const clusterText = d.triangulated_group || "";
+                      const cleanNote = String(d.notes || "").replace(/^\[score-check:[^\]]*\]\s*/i, "").trim();
+                      return `
+                        <tr>
+                          <td>
+                            <div>${matchHtml}</div>
+                            ${testerHtml ? `<div class="muted-sm" style="margin-top:0.3rem">Tester: ${testerHtml}</div>` : ""}
+                          </td>
+                          <td class="tabular" style="white-space:nowrap">
+                            ${cm ? `<strong>${esc(cm)}</strong>` : `<span class="pill warn">Unquantified</span>`}
+                            ${d.segments ? `<div class="muted-sm" style="margin-top:0.15rem">${esc(d.segments)} segs</div>` : ""}
+                          </td>
+                          <td style="white-space:nowrap">${esc(d.predicted_relationship || "—")}</td>
+                          <td>
+                            <div style="display:flex;flex-direction:column;gap:0.25rem;align-items:flex-start">
+                              <span class="pill ${plausCls}">${esc(humanizeAttr(plaus))}</span>
+                              ${d.gps_corroboration_eligible ? `<span class="pill ok">GPS Eligible</span>` : ""}
+                              ${d.endogamy_caveat ? `<span class="pill warn">Endogamy Caveat</span>` : ""}
+                            </div>
+                          </td>
+                          <td>
+                            ${clusterText ? `<div style="font-weight:600;font-size:0.83rem;color:var(--ink)">${esc(clusterText)}</div>` : ""}
+                            ${cleanNote ? `<div class="muted-sm" style="margin-top:0.2rem">${esc(cleanNote)}</div>` : ""}
+                            ${d.source_path ? `<div class="muted-sm" style="margin-top:0.2rem">Source: <code>${esc(basename(d.source_path))}</code></div>` : ""}
+                          </td>
+                        </tr>
+                      `;
+                    })
+                    .join("")
+                : `<tr><td colspan="5" class="muted">No matching DNA records.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const dInp = document.getElementById("dnaSearchInput");
+    if (dInp) {
+      dInp.addEventListener("input", (e) => {
+        FILTERS.dnaQuery = e.target.value;
+        render();
+        const fresh = document.getElementById("dnaSearchInput");
+        if (fresh) {
+          fresh.focus();
+          fresh.setSelectionRange(fresh.value.length, fresh.value.length);
+        }
+      });
+    }
   }
 
   /* ============================================================
@@ -2393,6 +2513,7 @@
     else if (ACTIVE_TAB === "contradictions") renderContradictions(root);
     else if (ACTIVE_TAB === "merges") renderMerges(root);
     else if (ACTIVE_TAB === "research") renderResearch(root);
+    else if (ACTIVE_TAB === "dna") renderDna(root);
     else renderHealth(root);
   }
 
@@ -2494,6 +2615,20 @@
     const openRep = e.target.closest("[data-open-report]");
     if (openRep) {
       openAuditReport();
+      return;
+    }
+
+    const openCritic = e.target.closest("[data-open-critic-modal]");
+    if (openCritic) {
+      const latest = STATE?.workflow?.blind_critic?.latest;
+      if (latest) {
+        document.getElementById("criticScoreInput").value = latest.score ?? 9.5;
+        document.getElementById("criticBlockersInput").value = latest.blockers ?? 0;
+        document.getElementById("criticMajorsInput").value = latest.majors ?? 0;
+        document.getElementById("criticMinorsInput").value = latest.minors ?? 0;
+        document.getElementById("criticSummaryInput").value = latest.summary || "";
+      }
+      openModal("criticModal");
       return;
     }
 
@@ -2645,6 +2780,13 @@
       return;
     }
 
+    const dnaFilterBtn = e.target.closest("[data-dna-filter]");
+    if (dnaFilterBtn) {
+      FILTERS.dnaFilter = dnaFilterBtn.dataset.dnaFilter;
+      render();
+      return;
+    }
+
     const pktBtn = e.target.closest("[data-read-packet]");
     if (pktBtn) {
       const hp = (STATE.human_packets || [])[Number(pktBtn.dataset.readPacket)];
@@ -2690,10 +2832,46 @@
     }
   });
 
+  document.getElementById("criticForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      score: parseFloat(document.getElementById("criticScoreInput").value),
+      blockers: parseInt(document.getElementById("criticBlockersInput").value || "0", 10),
+      majors: parseInt(document.getElementById("criticMajorsInput").value || "0", 10),
+      minors: parseInt(document.getElementById("criticMinorsInput").value || "0", 10),
+      summary: document.getElementById("criticSummaryInput").value.trim(),
+    };
+    try {
+      const res = await fetch("/api/log-critic", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok || data.ok === false) {
+        showToast("Error: " + (data.error || "failed to log review"), "bad");
+        return;
+      }
+      STATE = data.state;
+      closeModal("criticModal");
+      updateChrome();
+      render();
+      const passed = data.recorded?.passed;
+      showToast(
+        passed
+          ? `Blind Critic PASSED (${data.recorded.score}/10, 0 blockers) recorded!`
+          : `Blind Critic review logged (${data.recorded.score}/10, ${data.recorded.blockers} blockers)`,
+        passed ? "ok" : "bad"
+      );
+    } catch {
+      showToast("Network error logging Blind Critic result", "bad");
+    }
+  });
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       // Close topmost open modal only so layered modals (e.g. Lightbox/Reader over Person Dossier) unwind cleanly
-      const modalOrder = ["lightboxModal", "readerModal", "promptModal", "driveModal", "personModal"];
+      const modalOrder = ["lightboxModal", "criticModal", "readerModal", "promptModal", "driveModal", "personModal"];
       for (const id of modalOrder) {
         const el = document.getElementById(id);
         if (el && !el.classList.contains("hidden")) {

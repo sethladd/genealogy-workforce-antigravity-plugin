@@ -176,6 +176,48 @@ def add_research_source(
     }
 
 
+def append_critic_review(
+    workspace: str,
+    score: float,
+    blockers: int,
+    majors: int = 0,
+    minors: int = 0,
+    summary: str = "",
+    reviewer: str = "gw-blind-critic",
+) -> dict:
+    """Append an Independent Blind Critic review result to 04_audit/blind_critic_reviews.jsonl."""
+    score_f = round(float(score), 2)
+    if not (0.0 <= score_f <= 10.0):
+        raise ValueError(f"Score must be between 0.0 and 10.0 (got {score})")
+    b_int = int(blockers)
+    maj_int = int(majors)
+    min_int = int(minors)
+    if b_int < 0 or maj_int < 0 or min_int < 0:
+        raise ValueError("Finding counts must be non-negative integers.")
+
+    ws = os.path.abspath(workspace)
+    report_path = os.path.join(ws, "06_published", "AUDIT_REPORT.md")
+    report_sha = sha256_file(report_path) if os.path.isfile(report_path) else ""
+
+    audit_dir = os.path.join(ws, "04_audit")
+    os.makedirs(audit_dir, exist_ok=True)
+    log_path = os.path.join(audit_dir, "blind_critic_reviews.jsonl")
+    entry = {
+        "ts": utc_now(),
+        "reviewer": (reviewer or "gw-blind-critic").strip(),
+        "score": score_f,
+        "blockers": b_int,
+        "majors": maj_int,
+        "minors": min_int,
+        "passed": bool(score_f >= 9.0 and b_int == 0),
+        "report_sha256": report_sha,
+        "summary": (summary or "").strip(),
+    }
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
 def main():
     parser = argparse.ArgumentParser(description="Research log & quarantined research_sources vault helpers.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -204,6 +246,15 @@ def main():
     p_add.add_argument("--person-id", default="")
     p_add.add_argument("--notes", default="")
 
+    p_critic = sub.add_parser("log-critic", help="Record an Independent Blind Critic review in 04_audit/blind_critic_reviews.jsonl")
+    p_critic.add_argument("--workspace", required=True)
+    p_critic.add_argument("--score", type=float, required=True, help="Score out of 10.0 (PASS >= 9.0)")
+    p_critic.add_argument("--blockers", type=int, required=True, help="Count of BLOCKER findings (PASS == 0)")
+    p_critic.add_argument("--majors", type=int, default=0, help="Count of MAJOR findings")
+    p_critic.add_argument("--minors", type=int, default=0, help="Count of MINOR findings")
+    p_critic.add_argument("--summary", default="", help="Brief summary of review findings")
+    p_critic.add_argument("--reviewer", default="gw-blind-critic")
+
     args = parser.parse_args()
     ws = os.path.abspath(args.workspace)
 
@@ -226,6 +277,12 @@ def main():
         res = add_research_source(
             ws, args.artifact, args.url, args.repository, args.citation,
             args.source_layer, args.info_layer, args.ticket_id, args.person_id, args.notes
+        )
+        print(json.dumps(res, indent=2))
+
+    elif args.cmd == "log-critic":
+        res = append_critic_review(
+            ws, args.score, args.blockers, args.majors, args.minors, args.summary, args.reviewer
         )
         print(json.dumps(res, indent=2))
 

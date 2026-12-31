@@ -29,7 +29,11 @@ CLI path: `GW=~/.gemini/config/plugins/genealogy-workforce/cli/gw.py`
 
 3. **Independent Blind Critic Gate:**
    - Invoke `gw-blind-critic` in a fresh subagent context with `references/blind-critic-checklist.md`.
-   - **Release Gate:** Must achieve `>= 9.0 / 10.0` with `0 Blockers`. If any `BLOCKER` or `MAJOR` flaw is reported, fix the root cause in SSoT, re-run `gw verify`, and re-verify.
+   - **Release Gate:** Must achieve `>= 9.0 / 10.0` with `0 Blockers`. Record every review result in `04_audit/blind_critic_reviews.jsonl` so the Workflow Workbench tracks pass/fail status:
+     ```bash
+     python3 "$GW" log-critic --workspace "<ws>" --score <score> --blockers <n> --majors <n> --minors <n> --summary "<one-line summary>"
+     ```
+   - If any `BLOCKER` or `MAJOR` flaw is reported, fix the root cause in SSoT, re-run `gw verify`, re-run `gw-blind-critic`, and log the passing review.
 
 4. **Generate Derived Outputs (Pure SSoT Projections):**
    ```bash

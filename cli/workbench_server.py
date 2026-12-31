@@ -33,6 +33,7 @@ if SCRIPT_DIR not in sys.path:
 
 import build_story_site  # noqa: E402
 import export_gedcom  # noqa: E402
+import research_io  # noqa: E402
 import state_graph  # noqa: E402
 import workflow_status  # noqa: E402
 
@@ -273,6 +274,28 @@ class WorkbenchHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json(200, {
                     "queued": entry,
                     "prompt": f"Run gw-research-sprint on ticket {ticket} in workspace {self.workspace}",
+                    "state": compile_workbench_state(self.workspace),
+                })
+                return
+
+            if path == "/api/log-critic":
+                payload = self.read_json_body()
+                if "score" not in payload or "blockers" not in payload:
+                    self.send_json(400, {"ok": False, "error": "Missing 'score' or 'blockers' field"})
+                    return
+                with ACTION_LOCK:
+                    recorded = research_io.append_critic_review(
+                        workspace=self.workspace,
+                        score=float(payload["score"]),
+                        blockers=int(payload["blockers"]),
+                        majors=int(payload.get("majors") or 0),
+                        minors=int(payload.get("minors") or 0),
+                        summary=str(payload.get("summary") or ""),
+                        reviewer=str(payload.get("reviewer") or "gw-blind-critic"),
+                    )
+                self.send_json(200, {
+                    "ok": True,
+                    "recorded": recorded,
                     "state": compile_workbench_state(self.workspace),
                 })
                 return

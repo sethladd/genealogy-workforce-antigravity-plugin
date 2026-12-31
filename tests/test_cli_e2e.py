@@ -237,6 +237,19 @@ def main():
             with urllib.request.urlopen(req_b, timeout=5) as resp:
                 bresp = json.loads(resp.read().decode("utf-8"))
                 assert bresp["story"]["claims"] == 1
+
+            req_c = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/log-critic",
+                data=json.dumps({"score": 9.6, "blockers": 0, "majors": 0, "minors": 1, "summary": "Spot-checked citations & scans."}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_c, timeout=5) as resp:
+                cresp = json.loads(resp.read().decode("utf-8"))
+                assert cresp["recorded"]["passed"] is True
+                pub_stage = next(s for s in cresp["state"]["workflow"]["stages"] if s["id"] == "publish")
+                bc_step = next(st for st in pub_stage["substeps"] if st["id"] == "blind_critic")
+                assert bc_step["status"] == "complete", f"Expected complete blind_critic step, got {bc_step}"
         finally:
             srv.shutdown()
             srv.server_close()

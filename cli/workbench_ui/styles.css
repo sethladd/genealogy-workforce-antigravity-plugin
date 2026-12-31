@@ -1362,6 +1362,8 @@ details summary {
   font-size: 0.7rem;
   font-weight: 500;
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .chip-extra {
   font-size: 0.72rem;
